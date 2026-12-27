@@ -1,0 +1,153 @@
+name: Recharge release verification
+on:
+  push:
+    branches: [ci/verify-recharge-b209566]
+permissions:
+  contents: read
+  packages: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Fetch released images only
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          repo=ghcr.io/uskyu/game-boosting-platform
+          for part in backend frontend; do
+            for rev in f1e69437ff1149bbe047203d131ef6410b01b2af b2095664ad6f5f071fc90a1365d2f63a804f1710; do
+              img="$repo-$part:sha-$rev"
+              docker pull "$img" >/dev/null
+              test "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$img")" = "$rev"
+              docker tag "$img" "$part:${rev:0:7}"
+              docker image inspect -f '{{.Id}} {{.Os}}/{{.Architecture}}' "$img"
+            done
+          done
+          docker pull mysql:8.2 >/dev/null
+      - name: Verify startup, upgrade, coexistence and fallback with synthetic data
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker network create --internal recharge-test
+          export MYSQL_ROOT_PASSWORD=$(openssl rand -hex 20)
+          export MYSQL_USER=smoke MYSQL_PASSWORD=$(openssl rand -hex 16) MYSQL_DATABASE=checkout_smoke
+          export SECRET_KEY=$(openssl rand -hex 32) DEEPSEEK_API_KEY=unused DEFAULT_ADMIN_PASSWORD=$(openssl rand -hex 16)T1
+          export DEFAULT_ADMIN_EMAIL=admin@example.com DB_URL="mysql+aiomysql://smoke:${MYSQL_PASSWORD}@db:3306/checkout_smoke"
+          export FAKE_MERCHANT_KEY=$(openssl rand -hex 24)
+          for key in MYSQL_PASSWORD MYSQL_ROOT_PASSWORD SECRET_KEY DEFAULT_ADMIN_PASSWORD DB_URL FAKE_MERCHANT_KEY; do printf '::add-mask::%s\n' "${!key}"; done
+          docker run -d --name db --network recharge-test -e MYSQL_ROOT_PASSWORD -e MYSQL_DATABASE -e MYSQL_USER -e MYSQL_PASSWORD mysql:8.2 --default-time-zone=+00:00 --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci >/dev/null
+          sql() { docker exec -i db sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql -h127.0.0.1 -u"$MYSQL_USER" -NB "$MYSQL_DATABASE"'; }
+          for i in {1..75}; do if sql <<< 'SELECT 1' >/dev/null 2>&1; then break; fi; sleep 2; done
+          sql <<< 'SELECT DATABASE(), VERSION(), @@time_zone;'
+          start() {
+            name=$1; tag=$2; shift 2
+            docker run -d --network recharge-test --name "$name" -e DB_URL -e SECRET_KEY -e DEEPSEEK_API_KEY -e DEFAULT_ADMIN_EMAIL -e DEFAULT_ADMIN_PASSWORD -e FAKE_MERCHANT_KEY -e DEBUG=false -e TZ=Asia/Shanghai "$@" backend:"$tag" >/dev/null
+            for i in {1..65}; do
+              if docker exec "$name" python -c 'import urllib.request as u; assert u.urlopen("http://127.0.0.1:8000/health",timeout=3).status==200' 2>/dev/null; then
+                printf 'healthy %s %s\n' "$name" "$tag"; return 0
+              fi
+              if [ "$(docker inspect -f '{{.State.Running}}' "$name")" != true ]; then break; fi
+              sleep 2
+            done
+            docker logs "$name" 2>&1 | grep -E 'alembic.runtime|Error:|Traceback' | cut -c1-160 | tail -10 || true
+            return 1
+          }
+          web() {
+            docker run --network recharge-test -d --name "$1" frontend:"$2" >/dev/null
+            for i in {1..20}; do if docker exec "$1" wget -q -O /dev/null http://127.0.0.1/nginx-health; then break; fi; sleep 1; done
+            docker exec "$1" wget -q -O /dev/null http://127.0.0.1/api/v1/site/settings
+            docker exec "$1" wget -q -O- http://127.0.0.1/ | grep -oE 'assets/index-[a-zA-Z0-9_-]+\.js'
+          }
+          cat > "$RUNNER_TEMP/probe.py" <<'PY'
+          import os, sys, json, urllib.request as url, urllib.parse as parse, asyncio
+          from decimal import Decimal
+          def api(path, payload=None, form=False):
+              data = (parse.urlencode(payload) if form else json.dumps(payload)).encode() if payload is not None else None
+              req = url.Request('http://127.0.0.1:8000/api/v1'+path, data=data, headers={'Authorization':'Bearer '+token,'Content-Type':'application/x-www-form-urlencoded' if form else 'application/json'})
+              with url.urlopen(req,timeout=10) as r: return r.read().decode().strip() if form else json.load(r)
+          token=''
+          token=api('/auth/login', {'email':os.environ['DEFAULT_ADMIN_EMAIL'],'password':os.environ['DEFAULT_ADMIN_PASSWORD'],'device_id':'checkout-release'})['access_token']
+          base='/wallet/recharge'
+          key=os.environ['FAKE_MERCHANT_KEY'];mode=sys.argv[1]
+          if mode=='old':
+              api('/admin/payment/settings',dict(enabled=True,min_amount=10,pay_address='https://sandbox.invalid/pay',epay_id='12345',epay_key=key,alipay_enabled=True,wxpay_enabled=False))
+          if mode in ('old','new','rollback'):
+              amount={'old':12,'new':31,'rollback':19}[mode]
+              order=api(base,{'amount':amount,'payment_method':'alipay'})
+              assert order['trade_no']==order['params']['out_trade_no'] and order['pay_url'].startswith('https://sandbox.invalid/')
+              assert api(base+'/mine')['items'][0]['trade_no']==order['trade_no']
+              if mode=='new':
+                  assert order['expires_at'] and order['attempt_id']
+                  assert api('/admin/payment/settings')['checkout_minutes']==30
+                  assert any(not item['can_pay'] and not item['expires_at'] for item in api(base+'/mine')['items'] if float(item['amount'])==12)
+                  from app.main import app
+                  from app.db.session import async_session_factory,engine
+                  from app.models.recharge import RechargeOrder
+                  from app.services import recharge_checkout
+                  from sqlalchemy import select
+                  from starlette.requests import Request
+                  async def seed_attempt():
+                      async with async_session_factory() as s:
+                          row=await s.scalar(select(RechargeOrder).where(RechargeOrder.trade_no==order['trade_no']))
+                          req=Request({'type':'http','headers':[]})
+                          recharge_checkout.issue_attempt(row,row.gateway,req,'https://sandbox.invalid/notify','https://sandbox.invalid/return')
+                          await s.commit()
+                      await engine.dispose()
+                  asyncio.run(seed_attempt())
+              print(mode,'read/write OK')
+          if mode=='settle':
+              from app.main import app
+              from app.services import epay_service
+              rows=api('/admin/payment/recharges')['items']
+              for value in (12,31,19):
+                  row=next(i for i in rows if Decimal(i['amount'])==value and i['trade_no'].startswith('RCG'))
+                  n=row['trade_no']
+                  if value==31:
+                      assert len(row['attempts'])==2
+                      n=row['attempts'][1]['trade_no'];assert n.startswith('RCP')
+                  fields=epay_service.generate_params({'pid':'12345','trade_no':f'FAKE-{value}','out_trade_no':n,'type':'alipay','money':str(value),'trade_status':'TRADE_SUCCESS'},key)
+                  for repeat in range(2): assert api(base+'/notify',fields,True)=='success'
+              assert Decimal(api('/wallet')['available_balance'])==62
+              print('Original, retry and legacy callbacks credited once each; repeated callbacks harmless')
+          PY
+          probe() { docker exec -i "$1" python - "$2" < "$RUNNER_TEMP/probe.py"; }
+          start previous f1e6943
+          probe previous old
+          test "$(sql <<< 'SELECT version_num FROM alembic_version')" = 092_after_sale_proof
+          sql <<'SQL'
+          INSERT INTO recharge_orders(trade_no,user_id,amount,payment_method,status,created_at)
+            WITH RECURSIVE seq AS (SELECT 1 n UNION ALL SELECT n+1 FROM seq WHERE n<100)
+            SELECT CONCAT('LEGACY',a.n,'X',b.n),(SELECT MIN(id) FROM users),10,'alipay','CLOSED',UTC_TIMESTAMP()-INTERVAL 5 DAY FROM seq a JOIN seq b ON b.n<=67;
+          SHOW CREATE TABLE payment_settings;
+          SHOW CREATE TABLE recharge_orders;
+          SQL
+          indexes() { sql <<< "SELECT table_name,index_name,non_unique,seq_in_index,column_name FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name IN ('payment_settings','recharge_orders') ORDER BY 1,2,4"; }
+          indexes > "$RUNNER_TEMP/old-indexes"
+          docker create --name extract backend:b209566 >/dev/null
+          docker cp extract:/app/alembic/versions/093_recharge_checkout.py "$RUNNER_TEMP/093.py"
+          export DB_URL
+          docker run --rm --network recharge-test -e DB_URL -e SECRET_KEY -e DEEPSEEK_API_KEY backend:b209566 python -m alembic upgrade head &
+          migration=$!
+          for i in {1..5}; do sql <<< 'SELECT COUNT(*) FROM recharge_orders; UPDATE payment_settings SET min_amount=10 WHERE id=1;'; done
+          wait "$migration"
+          test "$(sql <<< 'SELECT version_num FROM alembic_version')" = 093_recharge_checkout
+          indexes | diff -u "$RUNNER_TEMP/old-indexes" -
+          sql <<< 'SHOW CREATE TABLE payment_settings; SHOW CREATE TABLE recharge_orders; SHOW CREATE TABLE recharge_attempts;'
+          test "$(sql <<< 'SELECT COUNT(*) FROM recharge_orders WHERE expires_at IS NULL')" = 6701
+          start backend b209566
+          web current_web b209566
+          probe backend new
+          docker stop previous >/dev/null
+          # Retain 093 and its callback handler throughout frontend rollback. The legacy app
+          # is tested for old reads/writes only, never as the handler of new payment attempts.
+          start legacy f1e6943 -v "$RUNNER_TEMP/093.py:/app/alembic/versions/093_recharge_checkout.py:ro"
+          probe legacy rollback
+          web old_web f1e6943
+          probe backend settle
+          test "$(sql <<< 'SELECT COUNT(*) FROM recharge_attempts')" = 2
+          test "$(sql <<< 'SELECT COUNT(*) FROM wallet_transactions WHERE recharge_order_id IS NOT NULL')" = 3
+          echo 'Verified previous and new images, old frontend with current backend, 093 preservation and late callbacks.'
