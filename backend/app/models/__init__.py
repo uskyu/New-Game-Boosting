@@ -45,7 +45,7 @@ from app.models.order_after_sale import AfterSaleStatus, OrderAfterSale
 from app.models.order_cancel_request import OrderCancelRequest, OrderCancelRequestStatus
 from app.models.order_template import OrderTemplate
 from app.models.platform_income import PlatformIncome
-from app.models.recharge import RechargeOrder, RechargeStatus
+from app.models.recharge import RechargeAttempt, RechargeOrder, RechargeStatus
 from app.models.review import Review
 from app.models.service_fee import ServiceFeeSetting
 from app.models.site_setting import SiteSetting
@@ -101,6 +101,7 @@ __all__ = [
     "PaymentSetting",
     "PaymentStatus",
     "PlatformIncome",
+    "RechargeAttempt",
     "RechargeOrder",
     "RechargeStatus",
     "Review",

@@ -9,11 +9,14 @@
 import logging
 from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Query, Request, status
+from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from fastapi.responses import PlainTextResponse
 
 from app.api.deps import CurrentUser, DatabaseSession
+from app.api.rate_limit import enforce_user_limit
 from app.schemas.recharge import (
+    RechargeActionResponse,
+    RechargeEvent,
     PayMethodOption,
     RechargeConfigResponse,
     RechargeCreateRequest,
@@ -21,7 +24,7 @@ from app.schemas.recharge import (
     RechargeListResponse,
     RechargeResponse,
 )
-from app.services import payment_gateway_service, recharge_service
+from app.services import payment_gateway_service, recharge_checkout, recharge_service
 
 logger = logging.getLogger(__name__)
 
@@ -59,9 +62,12 @@ async def get_recharge_config(
 async def create_recharge(
     payload: RechargeCreateRequest,
     request: Request,
+    response: Response,
     current_user: CurrentUser,
     db: DatabaseSession,
 ) -> RechargeCreateResponse:
+    response.headers["Cache-Control"] = "no-store"
+    enforce_user_limit(current_user.id, "recharge_create", 12, 60, code="PAY-008")
     # 管理员同样可以充值（便于联调与测试），不做角色限制
     order, pay_url, params = await recharge_service.create_recharge_order(
         db,
@@ -73,9 +79,40 @@ async def create_recharge(
     return RechargeCreateResponse(
         trade_no=order.trade_no,
         amount=order.amount,
+        expires_at=order.expires_at,
+        attempt_id=order.attempts[0].attempt_id,
         pay_url=pay_url,
         params=params,
     )
+
+
+@router.post("/{trade_no}/check", summary="核对本人原充值单的所有支付尝试")
+async def check_recharge(
+    trade_no: str, request: Request, response: Response, current_user: CurrentUser, db: DatabaseSession,
+) -> RechargeActionResponse:
+    return await _checkout_action(db, current_user.id, trade_no, request, response, resume=False)
+
+
+@router.post("/{trade_no}/resume", summary="核对后为本站原充值单打开新收银台")
+async def resume_recharge(
+    trade_no: str, request: Request, response: Response, current_user: CurrentUser, db: DatabaseSession,
+) -> RechargeActionResponse:
+    return await _checkout_action(db, current_user.id, trade_no, request, response, resume=True)
+
+
+async def _checkout_action(db, user_id, trade_no, request, response, *, resume):
+    response.headers["Cache-Control"] = "no-store"
+    enforce_user_limit(user_id, "recharge_check", 12, 60, code="PAY-008")
+    return await recharge_checkout.checkout_action(db, user_id, trade_no, request, resume=resume)
+
+
+@router.post("/{trade_no}/events", status_code=204, summary="仅记录浏览器跳转信号，不修改订单状态")
+async def record_checkout_event(
+    trade_no: str, payload: RechargeEvent, current_user: CurrentUser, db: DatabaseSession,
+) -> Response:
+    enforce_user_limit(current_user.id, "recharge_event", 60, 60, code="PAY-008")
+    await recharge_checkout.record_event(db, current_user.id, trade_no, payload)
+    return Response(status_code=204)
 
 
 @router.get(
@@ -96,8 +133,14 @@ async def list_my_recharges(
         page=page,
         page_size=page_size,
     )
+    setting = await recharge_service.get_or_create_payment_setting(db)
+    items = []
+    for order in orders:
+        item = RechargeResponse.model_validate(order)
+        item.can_pay = recharge_checkout.can_resume(order, setting)
+        items.append(item)
     return RechargeListResponse(
-        items=[RechargeResponse.model_validate(order) for order in orders],
+        items=items,
         total=total,
         page=page,
         page_size=page_size,
@@ -135,6 +178,7 @@ async def recharge_notify(
     except HTTPException:
         raise
     except Exception:
+        await db.rollback()
         logger.exception("Recharge notify processing failed")
         return PlainTextResponse("fail")
 

@@ -64,6 +64,7 @@ def _settings_response(
     return PaymentSettingResponse(
         enabled=setting.enabled,
         min_amount=setting.min_amount,
+        checkout_minutes=setting.checkout_minutes,
         active_gateway_id=active.id if active else None,
         gateways=[_gateway_response(item) for item in gateways],
         updated_at=setting.updated_at,
@@ -111,6 +112,8 @@ async def update_payment_settings(
 ) -> PaymentSettingResponse:
     setting = await recharge_service.get_or_create_payment_setting(db)
     setting.enabled = payload.enabled
+    if payload.checkout_minutes is not None:
+        setting.checkout_minutes = payload.checkout_minutes
     setting.min_amount = Decimal(str(payload.min_amount)).quantize(
         Decimal("0.01"), rounding=ROUND_HALF_UP
     )
@@ -303,6 +306,8 @@ def _recharge_response(order: RechargeOrder) -> AdminRechargeResponse:
         gateway_id=order.gateway_id,
         gateway_name=order.gateway_name,
         status=order.status,
+        expires_at=order.expires_at,
+        attempts=order.attempts,
         user=(
             AdminRechargeUser(id=user.id, username=user.username, email=user.email)
             if user is not None

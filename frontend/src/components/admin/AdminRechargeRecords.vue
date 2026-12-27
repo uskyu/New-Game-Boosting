@@ -15,6 +15,7 @@ import {
   getRechargeStatusMeta,
   useWalletStore,
 } from '@/stores/wallet'
+import CheckoutDiagnostics from './CheckoutDiagnostics.vue'
 import { formatCount, formatDateTime, formatPrice } from '@/utils/display'
 
 const store = useWalletStore()
@@ -28,6 +29,12 @@ const syncingKey = ref('')
 
 // 改判弹窗：target=SUCCESS / FAILED
 const decision = ref(null)
+const diagnosticOrder = ref(null)
+
+function diagnosticLabel(item) {
+  if (item.attempts?.some(attempt => attempt.needs_review)) return '额外付款待核对'
+  return `支付诊断 · ${item.attempts?.length || 0} 次`
+}
 
 const records = computed(() => store.adminRecharges)
 const pagination = computed(() => store.adminRechargesPagination)
@@ -55,6 +62,7 @@ function statusMeta(status) {
 
 // 回调是否真的成功：上游单号是回调成功回填的，最直接的证据
 function callbackLabel(item) {
+  if (item.notify_payload?.startsWith('主动查询补单')) return '查单到账'
   if (item.epay_trade_no) return '回调成功'
   if (item.status === 'SUCCESS') return '人工置成功'
   if (item.status === 'FAILED') return '未回调'
@@ -251,7 +259,7 @@ onMounted(() => {
         v-model="search"
         type="search"
         class="input min-h-[44px] sm:max-w-xs"
-        placeholder="商户单号、上游单号、用户名或邮箱"
+        placeholder="本站单号、送单号、上游单号、用户名或邮箱"
         aria-label="搜索支付记录"
         @keyup.enter="handleSearch"
       />
@@ -282,19 +290,16 @@ onMounted(() => {
 
     <template v-else>
       <!-- 桌面端：表格 -->
-      <div class="mt-5 hidden overflow-x-auto sm:block">
-        <table class="data-table !min-w-[1120px]">
+      <div class="mt-5 hidden xl:block">
+        <table class="data-table checkout-table !min-w-0 table-fixed">
           <thead>
             <tr>
-              <th>商户单号</th>
-              <th>用户</th>
-              <th class="text-right">金额</th>
-              <th>支付方式</th>
-              <th>支付通道</th>
-              <th>状态</th>
-              <th>回调</th>
-              <th>发起时间</th>
-              <th>到账 / 改判</th>
+              <th class="w-[22%]">本站单号 / 诊断</th>
+              <th class="w-[17%]">用户</th>
+              <th class="w-[10%] text-right">金额</th>
+              <th class="w-[12%]">通道 / 方式</th>
+              <th class="w-[10%]">状态 / 回调</th>
+              <th class="w-[15%]">发起 / 到账</th>
               <th class="text-right">操作</th>
             </tr>
           </thead>
@@ -305,22 +310,27 @@ onMounted(() => {
                 <p v-if="item.epay_trade_no" class="mt-0.5 font-mono text-[11px] text-ink-3">
                   上游 {{ item.epay_trade_no }}
                 </p>
+                <button v-if="item.attempts?.length" type="button" class="btn-ghost !px-0 text-xs"
+                  :class="{ '!text-danger': item.attempts.some(a => a.needs_review) }" @click="diagnosticOrder = item"
+                >{{ diagnosticLabel(item) }}</button>
               </td>
               <td>
                 <p class="text-sm text-ink-1">{{ userName(item) }}</p>
                 <p v-if="item.user" class="mt-0.5 text-[11px] text-ink-3">#{{ item.user.id }} · {{ item.user.email }}</p>
               </td>
               <td class="text-right font-semibold tabular-nums text-price">{{ formatPrice(item.amount) }}</td>
-              <td class="text-sm text-ink-2">{{ methodLabel(item.payment_method) }}</td>
-              <td class="text-sm text-ink-2">{{ item.gateway_name || '—' }}</td>
-              <td>
-                <span :class="['tag', statusMeta(item.status).tagClass]">{{ statusMeta(item.status).label }}</span>
+              <td class="text-sm text-ink-2">
+                <p>{{ item.gateway_name || '—' }}</p>
+                <p class="text-xs">{{ methodLabel(item.payment_method) }}</p>
               </td>
               <td>
-                <span :class="['tag', callbackClass(item)]">{{ callbackLabel(item) }}</span>
+                <div class="flex flex-col items-start gap-1 whitespace-nowrap">
+                  <span :class="['tag', statusMeta(item.status).tagClass]">{{ statusMeta(item.status).label }}</span>
+                  <span :class="['tag', callbackClass(item)]">{{ callbackLabel(item) }}</span>
+                </div>
               </td>
-              <td class="text-xs tabular-nums text-ink-2">{{ formatDateTime(item.created_at) }}</td>
               <td class="text-xs tabular-nums text-ink-2">
+                <p class="mb-1">{{ formatDateTime(item.created_at) }}</p>
                 <p v-if="item.marked_at">
                   <span class="text-ink-1">{{ formatDateTime(item.marked_at) }}</span>
                   <span class="ml-1 text-ink-3">人工</span>
@@ -366,8 +376,8 @@ onMounted(() => {
         </table>
       </div>
 
-      <!-- 移动端：卡片 -->
-      <div class="mt-5 space-y-3 sm:hidden">
+      <!-- 窄屏使用卡片，避免操作列被遮住。 -->
+      <div class="mt-5 space-y-3 xl:hidden">
         <article
           v-for="item in records"
           :key="item.id"
@@ -393,6 +403,9 @@ onMounted(() => {
           </p>
           <p v-if="item.admin_note" class="mt-1 text-xs text-ink-2">原因：{{ item.admin_note }}</p>
           <div class="mt-3 flex flex-wrap gap-2">
+            <button v-if="item.attempts?.length" type="button" class="btn-ghost min-h-[44px] !px-2 text-xs"
+              :class="{ '!text-danger': item.attempts.some(a => a.needs_review) }" @click="diagnosticOrder = item"
+            >{{ diagnosticLabel(item) }}</button>
             <button
               v-if="canSync(item)"
               type="button"
@@ -438,6 +451,8 @@ onMounted(() => {
         </div>
       </div>
     </template>
+
+    <CheckoutDiagnostics v-if="diagnosticOrder" :order="diagnosticOrder" @close="diagnosticOrder = null" />
 
     <!-- 改判确认弹窗：把「动谁的钱、动多少」写在最前面 -->
     <div
@@ -491,3 +506,13 @@ onMounted(() => {
     </div>
   </section>
 </template>
+
+<style scoped>
+.checkout-table :is(td, th) {
+  padding: 10px 6px;
+  overflow-wrap: anywhere;
+}
+.checkout-table button {
+  white-space: nowrap;
+}
+</style>

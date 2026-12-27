@@ -250,7 +250,7 @@ async def test_notify_url_follows_request_origin(
     )
     params = data["params"]
     assert params["notify_url"] == "https://shop.example.com/api/v1/wallet/recharge/notify"
-    assert params["return_url"] == "https://shop.example.com/wallet"
+    assert params["return_url"] == "https://shop.example.com/wallet?recharge_return=1"
 
 
 async def test_notify_url_falls_back_to_request_host(

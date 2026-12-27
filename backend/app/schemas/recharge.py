@@ -62,7 +62,35 @@ class RechargeCreateResponse(BaseModel):
     trade_no: str = Field(description="商户订单号")
     amount: Decimal = Field(description="充值金额（元）")
     pay_url: str = Field(description="支付网关地址，前端以 POST 表单提交")
-    params: dict[str, str] = Field(description="支付表单参数（已含签名）")
+    params: dict[str, str] = Field(description="支付表单参数（已含签名）", repr=False)
+    attempt_id: str
+    expires_at: datetime
+
+    @field_serializer("expires_at")
+    def serialize_deadline(self, value: datetime) -> str:
+        return serialize_datetime_utc(value)
+
+
+class RechargeActionResponse(BaseModel):
+    trade_no: str
+    status: RechargeStatus
+    expires_at: datetime | None
+    can_pay: bool = False
+    message: str
+    code: str | None = None
+    attempt_id: str | None = None
+    pay_url: str | None = None
+    params: dict[str, str] | None = Field(default=None, repr=False)
+
+    @field_serializer("expires_at")
+    def serialize_deadline(self, value: datetime | None) -> str | None:
+        return serialize_datetime_utc(value)
+
+
+class RechargeEvent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    event: Literal["SUBMIT", "PAGEHIDE", "RETURN", "INVALID_PARAMS", "TIMEOUT", "SUBMIT_ERROR"]
+    attempt_id: str = Field(pattern=r"^[0-9a-f]{32}$")
 
 
 class RechargeResponse(BaseModel):
@@ -76,7 +104,10 @@ class RechargeResponse(BaseModel):
     created_at: datetime = Field(description="创建时间")
     paid_at: datetime | None = Field(default=None, description="到账时间")
 
-    @field_serializer("created_at", "paid_at")
+    expires_at: datetime | None = None
+    can_pay: bool = False
+
+    @field_serializer("created_at", "paid_at", "expires_at")
     def serialize_dt(self, value: datetime | None) -> str | None:
         return serialize_datetime_utc(value)
 
@@ -106,6 +137,30 @@ class AdminRechargeUser(BaseModel):
     email: str = Field(description="邮箱")
 
 
+class CheckoutDiagnostics(BaseModel):
+    """仅给管理员的脱敏摘要，绝不序列化网关凭据、指纹或支付参数。"""
+
+    model_config = ConfigDict(from_attributes=True)
+    sequence: int
+    trade_no: str
+    provider_no: str | None
+    paid_at: datetime | None
+    needs_review: bool
+    device: str
+    attempted_at: datetime
+    submitted_at: datetime | None
+    left_at: datetime | None
+    returned_at: datetime | None
+    last_error: str | None
+    error_at: datetime | None
+    query_result: str | None
+    checked_at: datetime | None
+
+    @field_serializer("attempted_at", "paid_at", "submitted_at", "left_at", "returned_at", "error_at", "checked_at")
+    def serialize_dt(self, value: datetime | None) -> str | None:
+        return serialize_datetime_utc(value)
+
+
 class AdminRechargeResponse(BaseModel):
     """后台单条支付记录。
 
@@ -130,7 +185,10 @@ class AdminRechargeResponse(BaseModel):
     marked_at: datetime | None = Field(default=None, description="人工改判时间")
     admin_note: str | None = Field(default=None, description="人工改判原因")
 
-    @field_serializer("created_at", "paid_at", "marked_at")
+    expires_at: datetime | None = None
+    attempts: list[CheckoutDiagnostics] = Field(default_factory=list)
+
+    @field_serializer("created_at", "paid_at", "marked_at", "expires_at")
     def serialize_dt(self, value: datetime | None) -> str | None:
         return serialize_datetime_utc(value)
 
@@ -206,6 +264,7 @@ class PaymentSettingUpdate(BaseModel):
 
     enabled: bool = Field(default=True, description="是否开启充值")
     min_amount: Decimal = Field(default=Decimal("0.01"), gt=0, description="单笔最低充值金额（元）")
+    checkout_minutes: int | None = Field(default=None, ge=1, le=1440, strict=True)
 
     pay_address: str | None = Field(default=None, max_length=500, description="（旧字段）提交地址")
     epay_id: str | None = Field(default=None, max_length=64, description="（旧字段）商户号")
@@ -308,6 +367,7 @@ class PaymentSettingResponse(BaseModel):
 
     enabled: bool
     min_amount: Decimal
+    checkout_minutes: int
     active_gateway_id: int | None = None
     gateways: list[PaymentGatewayResponse] = Field(default_factory=list)
     updated_at: datetime

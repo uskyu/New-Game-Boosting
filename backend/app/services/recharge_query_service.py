@@ -26,6 +26,7 @@
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 from dataclasses import dataclass
@@ -39,7 +40,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.payment_gateway import PaymentGateway
 from app.models.recharge import RechargeOrder, RechargeStatus
-from app.services.payment_gateway_service import resolve_query_url
+from app.services.payment_gateway_service import resolve_query_url, resolve_submit_url
 from app.services.wallet_service import get_wallet_service
 
 logger = logging.getLogger(__name__)
@@ -240,11 +241,20 @@ async def query_gateway_order(
 
     upstream = _truncate_payload(payload)
 
-    # 注意：查不到时 HTTP 同样是 200，只有 code != 1 才能判定「没这笔单」
+    # code 非 1 也可能是鉴权、限流、维护错误。只有明确的无单答复可视为未建单。
     if _as_int(payload.get("code")) != 1:
-        message = str(payload.get("msg") or "").strip() or "上游未查询到该订单"
-        return QueryResult(QueryOutcome.NOT_FOUND, message, upstream)
+        reason = str(payload.get("msg") or "").strip().rstrip("！!。.")
+        if _as_int(payload.get("code")) in (0, -1) and not payload.get("trade_no") and "status" not in payload and reason in {
+            "没有找到订单", "订单不存在", "未找到该订单", "未找到订单", "订单号不存在", "该订单不存在", "没有找到该订单",
+        }:
+            return QueryResult(QueryOutcome.NOT_FOUND, "上游没有找到订单", upstream)
+        return QueryResult(QueryOutcome.ERROR, "支付平台未能确认订单状态")
 
+    if (
+        payload.get("out_trade_no") is not None and str(payload["out_trade_no"]) != trade_no
+        or payload.get("pid") is not None and str(payload["pid"]) != merchant_id
+    ):
+        return QueryResult(QueryOutcome.ERROR, "支付平台返回的订单或商户不一致")
     status = _as_int(payload.get("status"))
     if status == 0:
         # 未支付：用户可能只是还没扫码/还没输密码。订单保持 PENDING，
@@ -339,20 +349,96 @@ async def sync_recharge_order(
             "订单未关联支付网关（历史订单或网关已删除），无法查询上游状态",
         )
 
+    if order.attempts:
+        results = await query_attempts(order, gateway)
+        return await apply_attempt_results(db, order, results)
     result = await query_gateway_order(
         gateway, order.trade_no, expected_amount=order.amount
     )
+    return await apply_query_result(db, order, result)
+
+
+def gateway_fingerprint(gateway: PaymentGateway) -> str:
+    """同一网关记录被改填其他商户或地址时，不得拿新配置续付旧单。"""
+    routing = [resolve_submit_url(gateway), resolve_query_url(gateway), gateway.merchant_id]
+    return hashlib.sha256(json.dumps(routing).encode()).hexdigest()
+
+
+async def query_attempts(order: RechargeOrder, gateway: PaymentGateway) -> dict[str, QueryResult]:
+    """只进行 HTTP 查询，不在等待过程中持有支付单行锁。每单最多六个尝试。"""
+    fingerprint = gateway_fingerprint(gateway)
+
+    async def lookup(attempt):
+        if attempt.gateway_fingerprint != fingerprint:
+            return QueryResult(QueryOutcome.ERROR, "原支付通道配置已变更，请联系管理员核对")
+        try:
+            result = await asyncio.wait_for(
+                query_gateway_order(gateway, attempt.trade_no, expected_amount=order.amount), timeout=7
+            )
+        except (asyncio.TimeoutError, httpx.HTTPError, ValueError):
+            return QueryResult(QueryOutcome.ERROR, "支付平台查单暂不可用")
+        if result.outcome in (QueryOutcome.PAID, QueryOutcome.UNPAID):
+            data = result.upstream or {}
+            if (
+                data.get("out_trade_no") != attempt.trade_no
+                or str(data.get("pid")) != gateway.merchant_id
+                or data.get("type", order.payment_method) != order.payment_method
+            ):
+                return QueryResult(QueryOutcome.ERROR, "支付平台未能确认原订单信息")
+            if result.outcome == QueryOutcome.UNPAID and _parse_money(data.get("money")) not in (Decimal(0), order.amount):
+                return QueryResult(QueryOutcome.AMOUNT_MISMATCH, "支付金额不符，请联系管理员")
+        return result
+
+    attempts = order.attempts
+    results = await asyncio.gather(*(lookup(a) for a in attempts))
+    return {a.trade_no: result for a, result in zip(attempts, results)}
+
+
+async def apply_attempt_results(
+    db: AsyncSession, order: RechargeOrder, results: dict[str, QueryResult], *, interactive: bool = False,
+) -> QueryResult:
+    # 多笔已付款全部记账核对，余额只按本站单号入一次。未知结果优先于“未付”。
+    paid = []
+    for number, result in results.items():
+        if result.outcome == QueryOutcome.PAID:
+            paid.append(await apply_query_result(db, order, result, attempt_trade_no=number))
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    for attempt in order.attempts:
+        result = results.get(attempt.trade_no)
+        if result is None:
+            continue
+        # 定时对账仅在结论变化时记录，避免周期性重写所有待支付记录。
+        if interactive or attempt.query_result != result.outcome.value:
+            attempt.query_result = result.outcome.value
+            attempt.checked_at = now
+    if paid:
+        return paid[0]
+    for result in results.values():
+        if result.outcome not in (QueryOutcome.NOT_FOUND, QueryOutcome.UNPAID):
+            return result
+    return next((r for r in results.values() if r.outcome == QueryOutcome.UNPAID), None) or next(iter(results.values()))
+
+
+async def apply_query_result(
+    db: AsyncSession, order: RechargeOrder, result: QueryResult, *, attempt_trade_no: str | None = None,
+) -> QueryResult:
+    """只复用已核验结果；交互查单与定时补单共用同一入账路径。"""
     if result.outcome is not QueryOutcome.PAID:
         return result
 
-    payload_text = json.dumps(result.upstream or {}, ensure_ascii=False)
+    # 仅保存对账所需的白名单，避免将原始响应里的凭据或签名传到后台。
+    payload_text = json.dumps({
+        key: value for key, value in (result.upstream or {}).items()
+        if key in {"code", "status", "pid", "type", "trade_no", "out_trade_no", "money", "addtime", "endtime"}
+    }, ensure_ascii=False)
     wallet_service = get_wallet_service(db)
     completed = await wallet_service.complete_recharge(
         order.trade_no,
         epay_trade_no=_upstream_trade_no(result.upstream),
         notify_payload=f"{_SYNC_PAYLOAD_PREFIX}{payload_text}",
+        **({"attempt_trade_no": attempt_trade_no} if attempt_trade_no else {}),
     )
-    if completed is None:
+    if completed is None or completed.status != RechargeStatus.SUCCESS:
         # 查询到已支付但没能入账：多半是同一时刻回调已经入账，或状态被人工改判。
         # complete_recharge 已经保证幂等，这里只报告，不重试。
         return QueryResult(
@@ -488,7 +574,13 @@ async def sync_pending_recharges(
                 _skip("gateway_disabled")
                 continue
 
-            query_result = await sync_recharge_order(db, order)
+            # 新单会写入每次的查单结果，不能一直持有前一笔的锁等待后续 HTTP。
+            if order.attempts:
+                async with db.begin_nested():
+                    query_result = await sync_recharge_order(db, order)
+                await db.commit()
+            else:
+                query_result = await sync_recharge_order(db, order)
         except Exception:
             # 单条异常（网关查询 / 上游 / DB 抖动）不得中断整轮扫描
             logger.exception(

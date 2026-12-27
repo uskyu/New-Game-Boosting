@@ -171,8 +171,40 @@ class RechargeOrder(Base):
         lazy="joined",
     )
 
+    # 到期仅停止打开新收银台，未到账的单仍可接收回调。旧单不推测支付期限。
+    expires_at: Mapped[datetime | None] = mapped_column()
+    attempts: Mapped[list["RechargeAttempt"]] = relationship(
+        lazy="selectin", order_by="RechargeAttempt.sequence", cascade="all, delete-orphan",
+    )
+
     def __repr__(self) -> str:
         return (
             f"<RechargeOrder(id={self.id}, trade_no={self.trade_no}, "
             f"amount={self.amount}, status={self.status.value})>"
         )
+
+
+class RechargeAttempt(Base):
+    """一次收银台请求，不是第二张充值单；不保存签名和表单。"""
+
+    __tablename__ = "recharge_attempts"
+
+    order_id: Mapped[int] = mapped_column(
+        ForeignKey("recharge_orders.id", ondelete="CASCADE"), primary_key=True, autoincrement=False
+    )
+    sequence: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    trade_no: Mapped[str] = mapped_column(String(64), unique=True)
+    gateway_fingerprint: Mapped[str] = mapped_column(String(64))
+    attempt_id: Mapped[str] = mapped_column(String(32))
+    provider_no: Mapped[str | None] = mapped_column(String(64))
+    paid_at: Mapped[datetime | None]
+    needs_review: Mapped[bool] = mapped_column(default=False, server_default="0")
+    device: Mapped[str] = mapped_column(String(32))
+    attempted_at: Mapped[datetime]
+    submitted_at: Mapped[datetime | None]
+    left_at: Mapped[datetime | None]
+    returned_at: Mapped[datetime | None]
+    last_error: Mapped[str | None] = mapped_column(String(12))
+    error_at: Mapped[datetime | None]
+    query_result: Mapped[str | None] = mapped_column(String(24))
+    checked_at: Mapped[datetime | None]

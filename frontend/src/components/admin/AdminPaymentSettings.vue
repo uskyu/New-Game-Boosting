@@ -3,7 +3,7 @@
  * 后台「支付设置」：全局开关 + 多支付网关管理。
  *
  * 页面分三块：
- * 1. 全局设置：充值开关、最低充值金额（PUT 只提交这两项）；
+ * 1. 全局设置：充值开关、最低充值金额与本站续付期限；
  * 2. 网关列表：每个网关可原地编辑，实时回显最终提交地址；
  * 3. 新增网关：默认展开空表单，创建后需手动「设为当前使用」。
  *
@@ -20,7 +20,8 @@ const savingSettings = ref(false)
 // 同一时刻只允许一个网关写操作，避免并发改到同一份配置
 const busyKey = ref('')
 
-const globalForm = reactive({ enabled: true, min_amount: '' })
+const globalForm = reactive({ enabled: true, min_amount: '', checkout_minutes: 30 })
+const settingsReady = ref(false)
 
 // { [gatewayId]: 可编辑草稿 }：编辑只改草稿，保存成功后才用接口返回值覆盖
 const drafts = reactive({})
@@ -64,6 +65,8 @@ function syncGlobal(data) {
   const settings = data || {}
   globalForm.enabled = settings.enabled !== false
   globalForm.min_amount = settings.min_amount != null ? String(settings.min_amount) : ''
+  globalForm.checkout_minutes = settings.checkout_minutes ?? 30
+  settingsReady.value = true
 }
 
 // 首次加载 / 新建网关后重建整份草稿
@@ -183,10 +186,17 @@ async function saveGlobalSettings() {
     return
   }
 
+  const minutes = Number(globalForm.checkout_minutes)
+  if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) {
+    notice.value = { type: 'error', text: '支付有效期须为 1 至 1440 分钟的整数' }
+    return
+  }
+  if (!settingsReady.value || savingSettings.value) return
   savingSettings.value = true
   const result = await store.updatePaymentSettings({
     enabled: globalForm.enabled,
     min_amount: minAmount,
+    checkout_minutes: minutes,
   })
   savingSettings.value = false
 
@@ -344,12 +354,18 @@ onMounted(loadSettings)
             placeholder="例如 10.00"
           />
         </div>
+        <div>
+          <label class="label" for="checkout-minutes">充值支付有效期（分钟）</label>
+          <input id="checkout-minutes" v-model.number="globalForm.checkout_minutes" type="number"
+            inputmode="numeric" min="1" max="1440" step="1" required class="input min-h-[44px]" />
+        </div>
+        <p class="text-xs leading-5 text-ink-2 sm:col-span-2">仅控制新订单的「立即支付」入口。到期后仍会核对到账，支付平台的实际时限以收银台为准。</p>
       </div>
       <div class="mt-4">
         <button
           type="submit"
           class="btn-primary min-h-[44px] !px-5"
-          :disabled="savingSettings || store.paymentSettingsLoading || Boolean(busyKey)"
+          :disabled="!settingsReady || savingSettings || store.paymentSettingsLoading || Boolean(busyKey)"
         >{{ savingSettings ? '保存中...' : '保存全局设置' }}</button>
       </div>
     </form>

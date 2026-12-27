@@ -228,4 +228,17 @@ api.interceptors.response.use(
   }
 )
 
+// 页面正在离开时普通 XHR 可能被浏览器取消。仅发送同源、无重试的跳转信号。
+export async function postPageSignal(path, data) {
+  const url = new URL(apiPath(path), window.location.href)
+  const token = useAuthStore().accessToken
+  if (!token || url.origin !== window.location.origin) return false
+  const response = await fetch(url, {
+    method: 'POST', keepalive: true, redirect: 'error',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify(data),
+  })
+  return response.ok
+}
+
 export default api

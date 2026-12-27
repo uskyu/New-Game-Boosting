@@ -1,0 +1,67 @@
+<script setup>
+import { computed, onMounted, onBeforeUnmount, ref } from 'vue'
+import { formatPrice, parseDate } from '@/utils/display'
+
+const clock = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium', hourCycle: 'h23',
+})
+function formatDateTime(raw) {
+  const date = parseDate(raw)
+  return date ? clock.format(date) : '—'
+}
+
+const props = defineProps({ order: { type: Object, required: true } })
+const emit = defineEmits(['close'])
+const dialog = ref(null)
+const attempts = computed(() => [...props.order.attempts].reverse())
+const queryLabels = {
+  PAID: '已付款', UNPAID: '未支付', NOT_FOUND: '上游未找到订单',
+  AMOUNT_MISMATCH: '金额不一致', ERROR: '未能确认', UNSUPPORTED: '通道不支持查单',
+}
+const errors = {
+  'PAY-002': '支付参数异常', 'PAY-003': '未观察到跳转', 'PAY-004': '表单提交异常',
+  'PAY-005': '无法确认支付状态', 'PAY-007': '通道不可用',
+}
+let focus, overflow
+onMounted(() => {
+  focus = document.activeElement
+  overflow = document.body.style.overflow
+  document.body.style.overflow = 'hidden'
+  dialog.value?.focus()
+})
+onBeforeUnmount(() => {
+  document.body.style.overflow = overflow
+  focus?.focus()
+})
+</script>
+
+<template>
+  <Teleport to="body">
+    <div class="modal-scrim modal-scrim--sheet" @click.self="emit('close')" @keydown.esc.prevent="emit('close')">
+      <section ref="dialog" role="dialog" aria-modal="true" tabindex="-1" aria-labelledby="checkout-log-title"
+        class="modal-card modal-sheet !max-w-lg overflow-y-auto">
+        <header class="flex items-center justify-between gap-2">
+          <h3 id="checkout-log-title" class="text-xl font-semibold text-ink-1">支付诊断 · {{ attempts.length }} 次</h3>
+          <button type="button" class="btn-ghost min-h-[44px]" @click="emit('close')">关闭</button>
+        </header>
+        <p class="break-all text-sm text-ink-2">{{ formatPrice(order.amount) }} · 本站单号 {{ order.trade_no }}</p>
+        <p class="mt-1 text-xs text-ink-2">支付入口截止 {{ formatDateTime(order.expires_at) }} · 页面离开不代表付款成功</p>
+        <article v-for="entry in attempts" :key="entry.sequence" class="mt-3 space-y-1.5 rounded-tile border border-line-1 p-3 text-xs leading-5 text-ink-2">
+          <div class="flex flex-wrap justify-between gap-1 font-medium text-ink-1">
+            <span>第 {{ entry.sequence }} 次 · {{ entry.device }}</span>
+            <time>{{ formatDateTime(entry.attempted_at) }}</time>
+          </div>
+          <p v-if="entry.needs_review" class="message-warning" role="alert">此笔付款未自动加款。请按下方单号核对额外扣款及退款，勿重复入账。</p>
+          <p class="select-all break-all font-mono">送单号 {{ entry.trade_no }}</p>
+          <p v-if="entry.provider_no" class="select-all break-all font-mono">平台流水 {{ entry.provider_no }}</p>
+          <p>提交表单：{{ entry.submitted_at ? formatDateTime(entry.submitted_at) : '未收到信号' }}</p>
+          <p>页面离开：{{ entry.left_at ? formatDateTime(entry.left_at) : '未收到信号' }}</p>
+          <p v-if="entry.returned_at">返回钱包：{{ formatDateTime(entry.returned_at) }}</p>
+          <p v-if="entry.paid_at" class="font-medium text-success">已确认付款 · {{ formatDateTime(entry.paid_at) }}</p>
+          <p v-if="entry.checked_at">上次查单：{{ queryLabels[entry.query_result] || '未知' }} · {{ formatDateTime(entry.checked_at) }}</p>
+          <p v-if="entry.last_error" class="text-warning">{{ entry.last_error }} {{ errors[entry.last_error] }} · {{ formatDateTime(entry.error_at) }}</p>
+        </article>
+      </section>
+    </div>
+  </Teleport>
+</template>

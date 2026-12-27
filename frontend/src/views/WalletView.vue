@@ -5,6 +5,7 @@ import { useRoute, useRouter } from 'vue-router'
 import PaymentPasswordModal from '@/components/PaymentPasswordModal.vue'
 import api from '@/utils/api'
 import { canWithdraw, paymentInputError, paymentMode } from '@/utils/paymentPassword'
+import { createRechargeFlow } from '@/utils/rechargePayment'
 import { wechatErrorText } from '@/utils/wechat'
 import { useAuthStore } from '@/stores/auth'
 import { useAfterSalesStore } from '@/stores/afterSales'
@@ -65,10 +66,27 @@ const rechargeConfig = computed(() => walletStore.rechargeConfig)
 const rechargeForm = ref({ amount: '', paymentMethod: '' })
 const rechargeError = ref('')
 const rechargeMessage = ref({ type: '', text: '' })
-const submittingRecharge = ref(false)
 const showRechargeModal = ref(false)
+const rechargeList = ref(null)
+const newRecharge = ref(null)
+const copyResult = ref(null)
+const rechargeFlow = createRechargeFlow({
+  store: walletStore,
+  userId: authStore.user?.id,
+  onCreated(order) {
+    // 首屏列表慢或暂不可用时仍展示本次订单；只保留展示字段，不保留表单内容。
+    newRecharge.value = order
+    rechargeForm.value.amount = ''
+    showRechargeRecords()
+    refreshRecharge(1)
+  },
+  refresh: refreshRecharge,
+})
+const { action: rechargeAction, notice: rechargeNotice } = rechargeFlow
+const submittingRecharge = computed(() => Boolean(rechargeAction.value))
 
 function openRecharge() {
+  if (submittingRecharge.value) return
   rechargeError.value = ''
   rechargeMessage.value = { type: '', text: '' }
   showRechargeModal.value = true
@@ -97,23 +115,49 @@ watch(
   { immediate: true }
 )
 
-// 易支付要求 POST 表单提交，用 params 构造隐藏表单并提交，把浏览器带到支付页
-function submitPayForm(payUrl, params) {
-  if (!payUrl || !params) return
-  const form = document.createElement('form')
-  form.method = 'POST'
-  form.action = payUrl
-  form.style.display = 'none'
-  Object.entries(params).forEach(([key, value]) => {
-    const input = document.createElement('input')
-    input.type = 'hidden'
-    input.name = key
-    input.value = String(value)
-    form.appendChild(input)
+function showRechargeRecords() {
+  showRechargeModal.value = false
+  walletPanelTab.value = 'recharges'
+  activeHistoryFilter.value = 'recharges'
+  historyLoaded.value.recharges = false
+  nextTick(() => {
+    rechargeList.value?.focus({ preventScroll: true })
+    rechargeList.value?.scrollIntoView({ block: 'start' })
   })
-  document.body.appendChild(form)
-  form.submit()
-  document.body.removeChild(form)
+}
+
+function refreshRecharge(page) {
+  now.value = serverNow()
+  walletStore.fetchWallet()
+  if (walletPanelTab.value === 'recharges' || historyLoaded.value.recharges) {
+    loadHistory('recharges', page || myRechargesPagination.value.page || 1, true)
+  }
+  if (walletPanelTab.value === 'transactions') loadHistory('transactions', 1, true)
+  else historyLoaded.value.transactions = false
+}
+
+async function copyTradeNo(tradeNo) {
+  let copied = false
+  try {
+    await navigator.clipboard.writeText(tradeNo)
+    copied = true
+  } catch {
+    // 部分内置浏览器不提供 Clipboard API，失败时保留可选中的完整订单号。
+    const field = document.createElement('textarea')
+    field.value = tradeNo
+    field.readOnly = true
+    field.className = 'sr-only'
+    document.body.appendChild(field)
+    try {
+      field.select()
+      copied = document.execCommand('copy')
+    } catch {
+      copied = false
+    } finally {
+      field.remove()
+    }
+  }
+  copyResult.value = { tradeNo, copied }
 }
 
 function validateRechargeForm() {
@@ -134,30 +178,15 @@ function validateRechargeForm() {
 }
 
 async function submitRecharge() {
+  if (submittingRecharge.value || walletStore.submitting) return
   rechargeMessage.value = { type: '', text: '' }
-  if (!validateRechargeForm()) {
-    return
-  }
-
-  submittingRecharge.value = true
-  const result = await walletStore.createRecharge(
-    Number(rechargeForm.value.amount),
-    rechargeForm.value.paymentMethod
-  )
-  submittingRecharge.value = false
-
-  if (!result.success) {
-    rechargeMessage.value = { type: 'error', text: result.error || '创建充值订单失败' }
-    return
-  }
-
-  rechargeMessage.value = { type: 'success', text: '正在跳转到支付页面…' }
-  showRechargeModal.value = false
-  submitPayForm(result.data?.pay_url, result.data?.params)
-  await Promise.all([loadHistory('recharges', 1, true), walletStore.fetchWallet()])
+  if (!validateRechargeForm()) return
+  const error = await rechargeFlow.create(Number(rechargeForm.value.amount), rechargeForm.value.paymentMethod)
+  if (error) rechargeMessage.value = { type: 'error', text: error }
 }
 
 function handleRechargesPage(page) {
+  if (submittingRecharge.value || walletStore.myRechargesLoading) return
   if (page < 1 || page > myRechargesPagination.value.pages || page === myRechargesPagination.value.page) {
     return
   }
@@ -376,7 +405,15 @@ async function refreshPayment() {
   }
 }
 
+function syncCountdown() {
+  window.clearInterval(countdownTimer)
+  if (document.hidden) return
+  now.value = serverNow()
+  countdownTimer = window.setInterval(() => { now.value = serverNow() }, 1000)
+}
+
 function refreshVisiblePayment() {
+  syncCountdown()
   if (!document.hidden && !paymentLoading.value && !submittingWithdrawal.value) refreshPayment()
 }
 
@@ -534,10 +571,39 @@ const transactions = computed(() => walletStore.transactions)
 const transactionsPagination = computed(() => walletStore.transactionsPagination)
 const myWithdrawals = computed(() => walletStore.myWithdrawals)
 const myWithdrawalsPagination = computed(() => walletStore.myWithdrawalsPagination)
-const myRecharges = computed(() => walletStore.myRecharges)
-const myRechargesPagination = computed(() => walletStore.myRechargesPagination)
 const activeHistoryFilter = ref('transactions')
 const historyLoaded = ref({ transactions: false, recharges: false, withdrawals: false })
+const myRechargesPagination = computed(() => historyLoaded.value.recharges
+  ? walletStore.myRechargesPagination
+  : { page: 1, pages: 1 })
+const myRecharges = computed(() => {
+  const items = historyLoaded.value.recharges ? walletStore.myRecharges : []
+  const preview = newRecharge.value
+  const rows = preview && !items.some(item => item.trade_no === preview.trade_no) ? [preview, ...items] : items
+  return rows.map(item => rechargeFlow.row(item, now.value))
+})
+
+const showRechargeIssue = ref(false)
+const issueOrder = computed(() => myRecharges.value.find(item => item.trade_no === rechargeNotice.value?.tradeNo))
+const issueDialog = ref(null)
+watch(rechargeNotice, notice => {
+  showRechargeIssue.value = Boolean(notice?.code && notice.tradeNo)
+})
+watch(showRechargeIssue, (open, _, onCleanup) => {
+  if (!open) return
+  const overflow = document.body.style.overflow
+  document.body.style.overflow = 'hidden'
+  nextTick(() => issueDialog.value?.focus())
+  onCleanup(() => {
+    document.body.style.overflow = overflow
+    rechargeList.value?.focus({ preventScroll: true })
+  })
+})
+
+watch(() => walletStore.myRecharges, items => {
+  rechargeFlow.reconcile(items)
+  if (newRecharge.value && items.some(item => item.trade_no === newRecharge.value.trade_no)) newRecharge.value = null
+})
 const historyError = ref('')
 const WALLET_HISTORY_PAGE_SIZE = 6
 const historyFilterOptions = [
@@ -558,12 +624,12 @@ const historyLoading = computed(() => {
   if (activeHistoryFilter.value === 'withdrawals') return walletStore.myWithdrawalsLoading
   return walletStore.transactionsLoading
 })
-let historyRequestId = 0
+const historyRequestIds = { transactions: 0, recharges: 0, withdrawals: 0 }
 
 async function loadHistory(filter = activeHistoryFilter.value, page = 1, force = false) {
   if (activeHistoryFilter.value === filter) historyError.value = ''
   if (!force && page === 1 && historyLoaded.value[filter]) return
-  const requestId = ++historyRequestId
+  const requestId = ++historyRequestIds[filter]
 
   const options = { page, pageSize: WALLET_HISTORY_PAGE_SIZE }
   let result
@@ -571,9 +637,11 @@ async function loadHistory(filter = activeHistoryFilter.value, page = 1, force =
   else if (filter === 'withdrawals') result = await walletStore.fetchMyWithdrawals(options)
   else result = await walletStore.fetchTransactions(options)
 
+  if (result?.stale || requestId !== historyRequestIds[filter]) return result
   if (result?.success) {
     historyLoaded.value = { ...historyLoaded.value, [filter]: true }
-  } else if (activeHistoryFilter.value === filter && requestId === historyRequestId) {
+    if (filter === 'recharges' && page !== 1) newRecharge.value = null
+  } else if (activeHistoryFilter.value === filter) {
     historyError.value = result?.error || '记录加载失败，请重试'
   }
   return result
@@ -738,26 +806,57 @@ async function refreshAll() {
   ])
 }
 
+function mountCheckout(userId) {
+  // 整页回跳时 /auth/me 可能晚于钱包挂载，必须等真实身份到位再消费标记。
+  const returnedTradeNo = rechargeFlow.mount(userId)
+  if (returnedTradeNo && walletPanelTab.value !== 'recharges') {
+    showRechargeRecords()
+    loadHistory('recharges', 1, true)
+  }
+  return returnedTradeNo
+}
+
+watch(() => authStore.user?.id, id => {
+  if (id != null) mountCheckout(id)
+})
+
 onMounted(() => {
   startPayment()
   document.addEventListener('visibilitychange', refreshVisiblePayment)
   window.addEventListener('payment-policy-changed', refreshPayment)
-  // 从接单失败弹窗「去充值」跳转过来：直接打开充值弹层，并清掉 URL 参数避免重进再弹
-  if (route.query.recharge === '1' && !authStore.isAdmin) {
-    openRecharge()
+  const returnedTradeNo = mountCheckout(authStore.user?.id)
+  if (route.query.recharge_return === '1') {
+    // 部分内置浏览器跨页不保留 sessionStorage。地址只用于定位，支付结果只读接口。
+    if (!returnedTradeNo) {
+      showRechargeRecords()
+      loadHistory('recharges', 1, true)
+    }
+    router.replace({ query: { ...route.query, recharge_return: undefined, recharge: undefined } })
+  } else if (route.query.recharge === '1' && !authStore.isAdmin) {
+    if (!returnedTradeNo) openRecharge()
     router.replace({ query: { ...route.query, recharge: undefined } })
   }
   // 并行拉取：钱包数据与审核中报名单互不依赖，串行会放大远程库延迟
   // 渠道开关单独一路：拉不到（如 403）不阻塞页面，isChannelEnabled 会按默认全开兜底
   // 售后闸门同样单独一路：拉不到只当无进行中售后，不阻塞钱包页
   Promise.all([refreshAll(), loadHistory('transactions', 1), fetchReviewClaims(), fetchRechargeData(), fetchDepositData(), withdrawalSettings.fetchChannels(), fetchAfterSaleGuard()])
-  countdownTimer = window.setInterval(() => {
-    now.value = serverNow()
-  }, 1000)
+  syncCountdown()
 })
+
+watch(() => authStore.sessionGeneration, () => {
+  // 登出或切换账号后，旧请求即使返回签名表单也不能再发起支付。
+  rechargeFlow.dispose()
+  historyRequestIds.recharges++
+  historyLoaded.value.recharges = false
+  newRecharge.value = null
+  rechargeNotice.value = null
+  copyResult.value = null
+  showRechargeModal.value = false
+}, { flush: 'sync' })
 
 onUnmounted(() => {
   requestId++
+  rechargeFlow.dispose()
   document.removeEventListener('visibilitychange', refreshVisiblePayment)
   window.removeEventListener('payment-policy-changed', refreshPayment)
   if (countdownTimer) window.clearInterval(countdownTimer)
@@ -778,6 +877,7 @@ onUnmounted(() => {
           <button
             v-if="rechargeConfig.enabled"
             type="button"
+            :disabled="submittingRecharge"
             class="btn-primary min-h-[36px] !px-2.5 text-[11px] sm:min-h-[40px] sm:!px-3 sm:text-xs"
             @click="openRecharge"
           >充值</button>
@@ -876,11 +976,11 @@ onUnmounted(() => {
     <!-- 账户与订单：一张卡 + 卡内四页签（交易中订单 / 资金流水 / 充值记录 / 提现记录） -->
     <section class="surface-card p-4 sm:p-5">
       <div class="flex items-center justify-between gap-2">
-        <h2 class="text-lg font-semibold text-ink-1 sm:text-xl">账户与订单</h2>
+        <h2 ref="rechargeList" tabindex="-1" class="scroll-mt-20 text-lg font-semibold text-ink-1 sm:text-xl">账户与订单</h2>
         <button
           type="button"
           class="btn-ghost min-h-[40px] shrink-0 !px-3 text-xs"
-          :disabled="walletPanelLoading"
+          :disabled="walletPanelLoading || submittingRecharge"
           @click="refreshWalletPanel"
         >{{ walletPanelLoading ? '加载中…' : '刷新' }}</button>
       </div>
@@ -894,6 +994,7 @@ onUnmounted(() => {
             class="shrink-0 !px-2.5 !py-1 text-[11px]"
             :class="walletPanelTab === tab.id ? 'tab-pill-active' : 'tab-pill'"
             :aria-pressed="walletPanelTab === tab.id"
+            :disabled="submittingRecharge && tab.id !== walletPanelTab"
             @click="switchWalletPanel(tab.id)"
           >{{ tab.label }}</button>
         </div>
@@ -1006,35 +1107,63 @@ onUnmounted(() => {
         </template>
 
         <template v-else-if="activeHistoryFilter === 'recharges'">
+          <div v-if="rechargeNotice && !rechargeNotice.tradeNo" class="message-warning mb-3">
+            {{ rechargeNotice.code }} · {{ rechargeNotice.text }}
+          </div>
           <div v-if="walletStore.myRechargesLoading" aria-busy="true">
             <div class="wallet-history-progress" role="status" aria-label="正在加载记录"><span></span></div>
           </div>
 
-          <div v-else-if="!myRecharges.length" class="empty-state">
+          <div v-if="!myRecharges.length && !walletStore.myRechargesLoading && !historyError" class="empty-state">
             <div class="empty-state__icon" aria-hidden="true">💳</div>
             <h3 class="empty-state__title">暂无充值记录</h3>
             <p class="empty-state__copy">充值订单创建后，支付状态会显示在这里。</p>
           </div>
 
-          <div v-else class="space-y-2">
+          <div v-else-if="myRecharges.length" class="space-y-3">
             <article
               v-for="item in myRecharges"
-              :key="item.id"
-              class="info-tile !p-3 transition-colors duration-base hover:bg-surface-3 sm:!p-4"
+              :key="item.trade_no || item.id"
+              class="info-tile min-w-0 !p-3 text-xs leading-5 text-ink-2 sm:!p-4"
             >
-              <div class="flex items-center justify-between gap-3">
-                <p class="text-base font-semibold tabular-nums text-price">{{ formatPrice(item.amount) }}</p>
+              <div class="flex flex-wrap items-center gap-2">
+                <p class="break-all text-base font-semibold tabular-nums text-price sm:text-lg">{{ formatPrice(item.amount) }}</p>
                 <span :class="['tag shrink-0', getRechargeStatusMeta(item.status).tagClass]">
                   {{ getRechargeStatusMeta(item.status).label }}
                 </span>
+                <button
+                  v-if="item.canPay"
+                  type="button" class="btn-primary btn-compact ml-auto shrink-0"
+                  :disabled="submittingRecharge" @click="rechargeFlow.query(item, true)"
+                >{{ item.payLabel }}</button>
               </div>
-              <div class="mt-2 flex items-center justify-between gap-3 text-xs text-ink-3">
-                <p class="min-w-0 truncate text-ink-2">
-                  {{ getRechargeMethodLabel(item.payment_method) }} · 单号 {{ item.trade_no || '-' }}
-                </p>
-                <p class="shrink-0">创建于 {{ formatDateTime(item.created_at) }}</p>
+              <div class="mt-1 flex flex-wrap items-center gap-x-2">
+                <p class="min-w-0 break-all">{{ getRechargeMethodLabel(item.payment_method) }} · 单号 <span class="select-all tabular-nums text-ink-1">{{ item.trade_no || '-' }}</span></p>
+                <button
+                  v-if="item.trade_no" type="button" class="btn-ghost btn-compact min-w-[44px] !px-1 !text-xs"
+                  aria-label="复制订单号" @click="copyTradeNo(item.trade_no)"
+                >{{ copyResult?.tradeNo === item.trade_no && copyResult.copied ? '已复制' : item.notice ? '复制订单号' : '复制' }}</button>
+                <span v-if="copyResult && copyResult.tradeNo === item.trade_no && !copyResult.copied" class="text-warning">请长按或选中单号手动复制</span>
+                <p v-if="item.created_at" class="sm:ml-auto">创建于 {{ formatDateTime(item.created_at) }}</p>
               </div>
-              <p v-if="item.paid_at" class="mt-1.5 text-xs text-ink-3">到账于 {{ formatDateTime(item.paid_at) }}</p>
+              <p v-if="item.paid_at" class="mt-1">到账于 {{ formatDateTime(item.paid_at) }}</p>
+              <template v-if="item.status === 'PENDING'">
+                <div v-if="item.notice" class="mt-2 !p-2 !text-[13px]" :class="item.notice.code ? 'message-warning' : 'message-info'">
+                  <span v-if="item.notice.code" class="font-semibold">{{ item.notice.code }} · </span>{{ item.notice.text }}
+                </div>
+                <div class="mt-1 flex flex-wrap items-center justify-between gap-x-2">
+                  <p v-if="item.expired && item.notice?.code !== 'PAY-006'" class="text-warning">本地支付入口已过期，不影响已付款订单到账。</p>
+                  <p v-else-if="!item.expired && item.deadline" class="flex flex-wrap gap-x-2 tabular-nums">
+                    <span>支付截止（北京时间）{{ item.deadline }}</span>
+                    <span class="font-medium text-warning" aria-live="off">剩余 {{ item.countdown }}</span>
+                  </p>
+                  <button
+                    v-if="item.trade_no" type="button" class="btn-ghost btn-compact ml-auto shrink-0 !px-1"
+                    :disabled="submittingRecharge" @click="rechargeFlow.query(item)"
+                  >{{ item.action === 'check' ? '检查中…' : '检查支付状态' }}</button>
+                </div>
+                <p v-if="item.canPay || item.notice">已扣款请先查状态，不要重复付款。<template v-if="item.canPay">再次支付会打开新收银台，请勿在旧收银台付款。</template></p>
+              </template>
             </article>
           </div>
 
@@ -1043,8 +1172,8 @@ onUnmounted(() => {
               {{ myRechargesPagination.page }} / {{ myRechargesPagination.pages }} · {{ formatCount(myRechargesPagination.total) }} 条
             </p>
             <div class="flex items-center gap-2">
-              <button class="btn-secondary min-h-[44px] !px-4" :disabled="myRechargesPagination.page <= 1" @click="handleRechargesPage(myRechargesPagination.page - 1)">上一页</button>
-              <button class="btn-secondary min-h-[44px] !px-4" :disabled="myRechargesPagination.page >= myRechargesPagination.pages" @click="handleRechargesPage(myRechargesPagination.page + 1)">下一页</button>
+              <button class="btn-secondary min-h-[44px] !px-4" :disabled="submittingRecharge || historyLoading || myRechargesPagination.page <= 1" @click="handleRechargesPage(myRechargesPagination.page - 1)">上一页</button>
+              <button class="btn-secondary min-h-[44px] !px-4" :disabled="submittingRecharge || historyLoading || myRechargesPagination.page >= myRechargesPagination.pages" @click="handleRechargesPage(myRechargesPagination.page + 1)">下一页</button>
             </div>
           </div>
         </template>
@@ -1183,6 +1312,39 @@ onUnmounted(() => {
           </div>
           <router-link :to="{ name: 'deposit' }" class="mt-4 inline-flex text-sm text-primary hover:underline">查看全部档位权益 →</router-link>
         </div>
+      </div>
+    </teleport>
+
+    <teleport to="body">
+      <div v-if="showRechargeIssue && rechargeNotice" class="modal-scrim modal-scrim--sheet"
+        @click.self="showRechargeIssue = false" @keydown.esc.prevent="showRechargeIssue = false">
+        <section ref="issueDialog" role="alertdialog" aria-modal="true" tabindex="-1"
+          aria-labelledby="checkout-title" aria-describedby="checkout-message" class="modal-card modal-sheet !max-w-[440px]">
+          <div class="flex items-center justify-between gap-2">
+            <h3 id="checkout-title" class="text-xl font-semibold text-ink-1">
+              {{ ['PAY-002', 'PAY-003', 'PAY-004'].includes(rechargeNotice.code) ? '支付页面未正常打开' : '请核对充值状态' }}
+            </h3>
+            <button type="button" class="btn-ghost min-h-[44px] !px-2" @click="showRechargeIssue = false">关闭</button>
+          </div>
+          <p id="checkout-message" class="mt-1 text-sm leading-6 text-ink-2">{{ rechargeNotice.text }}</p>
+          <div class="mt-3 rounded-tile bg-surface-2 px-3 py-2 text-sm text-ink-2">
+            <p v-if="issueOrder" class="flex items-center justify-between gap-2">
+              <strong class="text-base text-ink-1">{{ formatPrice(issueOrder.amount) }} · {{ getRechargeMethodLabel(issueOrder.payment_method) }}</strong>
+              <span class="font-mono text-xs text-warning">{{ rechargeNotice.code }}</span>
+            </p>
+            <div class="flex items-center justify-between gap-1">
+              <span class="select-all break-all text-xs">{{ rechargeNotice.tradeNo }}</span>
+              <button type="button" class="btn-ghost min-h-[44px] shrink-0 !px-1 text-xs" @click="copyTradeNo(rechargeNotice.tradeNo)">
+                {{ copyResult?.tradeNo === rechargeNotice.tradeNo ? (copyResult.copied ? '已复制' : '请长按复制') : '复制单号' }}
+              </button>
+            </div>
+          </div>
+          <p class="mt-3 text-sm leading-6 text-ink-1">订单已保留。已扣款请勿重复支付；如需重试，请先关闭之前的收银台。</p>
+          <div v-if="issueOrder" class="mt-4 flex gap-2">
+            <button type="button" class="btn-secondary min-h-[44px] flex-1" @click="rechargeFlow.query(issueOrder)">检查支付状态</button>
+            <button v-if="issueOrder.canPay" type="button" class="btn-primary min-h-[44px] flex-1" @click="rechargeFlow.query(issueOrder, true)">重新支付</button>
+          </div>
+        </section>
       </div>
     </teleport>
 

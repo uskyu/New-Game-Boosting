@@ -61,6 +61,9 @@ class PaymentSetting(Base):
         server_default="0.01",
     )
 
+    # 仅限制本站继续支付入口，不影响上游回调和补单。
+    checkout_minutes: Mapped[int] = mapped_column(Integer, nullable=False, default=30, server_default="30")
+
     updated_by: Mapped[int | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )

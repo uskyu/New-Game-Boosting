@@ -16,7 +16,7 @@ import hashlib
 import hmac
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from urllib.parse import urlparse
 
@@ -28,7 +28,7 @@ from app.core.config import settings as app_settings
 from app.models.notification import NotificationType
 from app.models.payment_gateway import PaymentGateway
 from app.models.payment_setting import PAY_METHOD_NAMES, PaymentSetting
-from app.models.recharge import RechargeOrder, RechargeStatus
+from app.models.recharge import RechargeAttempt, RechargeOrder, RechargeStatus
 from app.models.user import User
 from app.models.wallet import WalletTransactionType
 from app.services import epay_service, payment_gateway_service
@@ -118,7 +118,8 @@ def build_notify_urls(request) -> tuple[str, str]:
     """返回 (notify_url, return_url)，均基于本次请求推导出的站点地址。"""
     origin = _origin_from_request(request)
     prefix = app_settings.API_V1_PREFIX.rstrip("/")
-    return f"{origin}{prefix}/wallet/recharge/notify", f"{origin}/wallet"
+    # 只作回到充值记录的导航提示，不暴露订单号，也不据此判断付款结果。
+    return f"{origin}{prefix}/wallet/recharge/notify", f"{origin}/wallet?recharge_return=1"
 
 
 async def create_recharge_order(
@@ -162,33 +163,15 @@ async def create_recharge_order(
             detail="充值金额必须大于 0",
         )
 
+    from app.services import recharge_checkout
+
     notify_url, return_url = build_notify_urls(request)
     trade_no = epay_service.generate_trade_no(user.id)
-    try:
-        submit_url = payment_gateway_service.resolve_submit_url(gateway)
-    except payment_gateway_service.GatewayAddressError as err:
-        # 地址填错是配置问题，不能让用户看到 500
-        logger.error("Active payment gateway %s has invalid url: %s", gateway.id, err)
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="支付网关配置有误，请联系管理员",
-        ) from err
-
-    # 先构造支付参数：配置有问题时立刻失败，不留下无法支付的僵尸订单
-    pay_url, params = epay_service.build_purchase(
-        submit_url=submit_url,
-        partner_id=gateway.merchant_id,
-        key=gateway.secret_key,
-        pay_type=payment_method,
-        out_trade_no=trade_no,
-        name=f"账户充值 {epay_service.format_money(amount)}元",
-        money=amount,
-        notify_url=notify_url,
-        return_url=return_url,
-    )
-
+    now = recharge_checkout.now_utc()
     order = RechargeOrder(
         trade_no=trade_no,
+        created_at=now,
+        expires_at=now + timedelta(minutes=setting.checkout_minutes),
         user_id=user.id,
         amount=amount,
         payment_method=payment_method,
@@ -196,9 +179,9 @@ async def create_recharge_order(
         gateway_id=gateway.id,
         gateway_name=gateway.name,
     )
+    pay_url, params = recharge_checkout.issue_attempt(order, gateway, request, notify_url, return_url)
     db.add(order)
     await db.flush()
-    await db.refresh(order)
 
     logger.info(
         "Recharge order %s created: user=%s amount=%s method=%s gateway=%s notify=%s",
@@ -345,9 +328,14 @@ async def handle_notify(
         logger.warning("Recharge notify without order number")
         return False
 
-    order_result = await db.execute(
-        select(RechargeOrder).where(RechargeOrder.trade_no == trade_no)
-    )
+    # 初次发起沿用本站单号；续付使用独立的网关商户单号，两者归属同一笔余额流水。
+    if trade_no.startswith("RCP"):
+        match = RechargeOrder.id == select(RechargeAttempt.order_id).where(
+            RechargeAttempt.trade_no == trade_no
+        ).scalar_subquery()
+    else:
+        match = RechargeOrder.trade_no == trade_no
+    order_result = await db.execute(select(RechargeOrder).where(match))
     existing = order_result.scalar_one_or_none()
     if existing is None:
         logger.warning("Recharge notify for unknown order: %s", trade_no)
@@ -373,6 +361,14 @@ async def handle_notify(
         if not any(_notify_signature_ok(params, gateway) for gateway in gateways):
             logger.warning("Recharge notify signature mismatch: %s", trade_no)
             return False
+
+    if existing.attempts and (
+        not existing.gateway
+        or (params.get("pid") and str(params["pid"]) != existing.gateway.merchant_id)
+        or (params.get("type") and params["type"] != existing.payment_method)
+    ):
+        logger.warning("Recharge notify merchant or channel mismatch: %s", trade_no)
+        return False
 
     if not _notify_is_paid(params):
         logger.info(
@@ -403,9 +399,14 @@ async def handle_notify(
 
     wallet_service = get_wallet_service(db)
     completed = await wallet_service.complete_recharge(
-        trade_no,
+        existing.trade_no,
+        attempt_trade_no=trade_no if existing.attempts else None,
         epay_trade_no=_notify_upstream_trade_no(params),
-        notify_payload=json.dumps(params, ensure_ascii=False),
+        notify_payload=json.dumps({
+            key: value for key, value in params.items()
+            if key in {"pid", "trade_no", "out_trade_no", "type", "trade_status", "money", "state",
+                       "amount", "mch_order_no", "pay_order_id"}
+        }, ensure_ascii=False),
     )
     return completed is not None
 
@@ -470,6 +471,9 @@ async def list_all_recharges(
             or_(
                 RechargeOrder.trade_no.ilike(term),
                 RechargeOrder.epay_trade_no.ilike(term),
+                RechargeOrder.id.in_(select(RechargeAttempt.order_id).where(or_(
+                    RechargeAttempt.trade_no.ilike(term), RechargeAttempt.provider_no.ilike(term),
+                ))),
                 RechargeOrder.user_id.in_(user_ids),
             )
         )

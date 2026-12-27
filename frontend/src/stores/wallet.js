@@ -6,7 +6,7 @@
 
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
-import api from '@/utils/api'
+import api, { postPageSignal } from '@/utils/api'
 
 // ── Display metadata shared by wallet views ──
 
@@ -230,12 +230,17 @@ export const useWalletStore = defineStore('wallet', () => {
   const quota = ref(null)
 
   // Actions
+  let walletRequest = 0
+  let rechargeRequest = 0
+
   async function fetchWallet() {
+    const request = ++walletRequest
     walletLoading.value = true
     error.value = null
 
     try {
       const response = await api.get('/wallet')
+      if (request !== walletRequest) return { success: false, stale: true }
       const data = response.data || {}
       // 数值可能以字符串返回，统一转 Number 容错
       wallet.value = {
@@ -247,10 +252,11 @@ export const useWalletStore = defineStore('wallet', () => {
       }
       return { success: true, data: wallet.value }
     } catch (err) {
+      if (request !== walletRequest) return { success: false, stale: true }
       error.value = err.message
       return { success: false, error: err.message }
     } finally {
-      walletLoading.value = false
+      if (request === walletRequest) walletLoading.value = false
     }
   }
 
@@ -485,13 +491,41 @@ export const useWalletStore = defineStore('wallet', () => {
       return { success: true, data: response.data }
     } catch (err) {
       error.value = err.message
-      return { success: false, error: err.message }
+      return { success: false, code: err.status === 429 ? 'PAY-008' : 'PAY-001', error: err.message }
     } finally {
       submitting.value = false
     }
   }
 
+  async function rechargeAction(tradeNo, action) {
+    try {
+      const { data } = await api.post(`/wallet/recharge/${encodeURIComponent(tradeNo)}/${action}`, null, { timeout: 14000 })
+      return { success: true, data }
+    } catch (err) {
+      const code = err.status === 429 ? 'PAY-008' : err.original?.response?.data?.detail?.code || 'PAY-005'
+      return { success: false, code, error: err.message || '支付状态暂时无法确认，请勿重复付款' }
+    }
+  }
+
+  const checkRecharge = tradeNo => rechargeAction(tradeNo, 'check')
+  const resumeRecharge = tradeNo => rechargeAction(tradeNo, 'resume')
+
+  async function reportRechargeEvent(tradeNo, event, attemptId) {
+    if (!tradeNo || !attemptId) return false
+    const path = `/wallet/recharge/${encodeURIComponent(tradeNo)}/events`
+    const payload = { event, attempt_id: attemptId || undefined }
+    try {
+      if (event === 'PAGEHIDE' || event === 'SUBMIT') return await postPageSignal(path, payload)
+      await api.post(path, payload, { timeout: 4000 })
+      return true
+    } catch {
+      // 诊断信号允许丢失，不能让它触发重复提交或阻断支付。
+      return false
+    }
+  }
+
   async function fetchMyRecharges(options = {}) {
+    const request = ++rechargeRequest
     myRechargesLoading.value = true
     error.value = null
 
@@ -503,14 +537,16 @@ export const useWalletStore = defineStore('wallet', () => {
         },
       })
 
+      if (request !== rechargeRequest) return { success: false, stale: true }
       myRecharges.value = response.data?.items || []
       myRechargesPagination.value = buildPagination(response.data, myRechargesPagination.value.pageSize)
       return { success: true }
     } catch (err) {
+      if (request !== rechargeRequest) return { success: false, stale: true }
       error.value = err.message
       return { success: false, error: err.message }
     } finally {
-      myRechargesLoading.value = false
+      if (request === rechargeRequest) myRechargesLoading.value = false
     }
   }
 
@@ -532,7 +568,7 @@ export const useWalletStore = defineStore('wallet', () => {
     }
   }
 
-  // 只提交全局开关与最低金额；网关字段各走 /admin/payment/gateways
+  // 全局开关、最低金额与新单续付期限；网关字段各走 /admin/payment/gateways
   async function updatePaymentSettings(payload) {
     paymentSettingsLoading.value = true
     error.value = null
@@ -819,6 +855,9 @@ export const useWalletStore = defineStore('wallet', () => {
     assignOrder,
     fetchRechargeConfig,
     createRecharge,
+    checkRecharge,
+    resumeRecharge,
+    reportRechargeEvent,
     fetchMyRecharges,
     fetchPaymentSettings,
     updatePaymentSettings,

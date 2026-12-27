@@ -31,7 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.money import is_whole_yuan, resolve_service_fee_rate
 from app.core.product_time import product_local_date, product_noon_utc, product_wall_text
 from app.models.order import Order
-from app.models.recharge import RechargeOrder, RechargeStatus
+from app.models.recharge import RechargeAttempt, RechargeOrder, RechargeStatus
 from app.models.user import User
 from app.models.wallet import Wallet, WalletTransaction, WalletTransactionType
 from app.models.withdrawal import WithdrawalChannel, WithdrawalRequest, WithdrawalStatus
@@ -510,6 +510,7 @@ class WalletService:
         *,
         epay_trade_no: str | None = None,
         notify_payload: str | None = None,
+        attempt_trade_no: str | None = None,
     ) -> RechargeOrder | None:
         """把一笔待支付充值订单置为成功并给用户入账。
 
@@ -528,11 +529,33 @@ class WalletService:
             select(RechargeOrder)
             .where(RechargeOrder.trade_no == trade_no)
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         order = result.scalar_one_or_none()
         if order is None:
             logger.warning("Recharge notify for unknown trade_no=%s", trade_no)
             return None
+
+        if attempt_trade_no:
+            # 所有回调和补单均先锁本站单，再锁对应的收银台尝试。不同尝试真的都付款时，
+            # 不重复加余额，也不能把第二笔误当成同一回调的重放。
+            attempt = await self._db.scalar(
+                select(RechargeAttempt)
+                .where(RechargeAttempt.order_id == order.id, RechargeAttempt.trade_no == attempt_trade_no)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if attempt is None:
+                return None
+            if attempt.paid_at is None:
+                attempt.paid_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                attempt.provider_no = (epay_trade_no or "")[:64] or None
+                attempt.needs_review = order.status != RechargeStatus.PENDING
+                if attempt.needs_review:
+                    logger.warning("Extra payment requires reconciliation order=%s attempt=%s", order.id, attempt.sequence)
+                await self._db.flush()
+            if attempt.needs_review:
+                return order
 
         if order.status == RechargeStatus.SUCCESS:
             # 上游重复回调：已入账，直接确认，不重复加钱
@@ -553,6 +576,8 @@ class WalletService:
             order.notify_payload = notify_payload
 
         wallet = await self.get_or_create_wallet(order.user_id)
+        # 查单与回调可同时到达。锁内重读余额，不能复用本事务早先的快照。
+        await self._db.refresh(wallet, with_for_update=True)
         try:
             async with self._db.begin_nested():
                 await self.credit(

@@ -32,6 +32,8 @@ logging.basicConfig(
     level=logging.DEBUG if settings.DEBUG else logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
+# httpx 的 INFO 请求日志会包含支付查单 URL 中的商户凭据。
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 UPLOAD_PATH = Path(settings.UPLOAD_DIR)
 UPLOAD_PATH.mkdir(parents=True, exist_ok=True)
@@ -132,8 +134,8 @@ async def _recharge_sync_loop() -> None:
     """周期查询上游支付状态，给「用户已付款但回调没到」的充值单补单。
 
     单轮失败只 log，等待下一轮；取消时立即退出。补单入账由
-    ``sync_pending_recharges`` 内部按金额核对后调用 ``complete_recharge``
-    完成，本身就幂等，因此这里每轮全量扫一遍是安全的。
+    ``sync_pending_recharges`` 内部按金额核对后调用 ``complete_recharge``，
+    多次支付尝试按单提交，外层提交剩余历史单的改动。
     """
     from app.services.recharge_query_service import sync_pending_recharges
 
