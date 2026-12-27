@@ -67,7 +67,7 @@ jobs:
           from decimal import Decimal
           def api(path, payload=None, form=False):
               data = (parse.urlencode(payload) if form else json.dumps(payload)).encode() if payload is not None else None
-              req = url.Request('http://127.0.0.1:8000/api/v1'+path, data=data, headers={'Authorization':'Bearer '+token,'Content-Type':'application/x-www-form-urlencoded' if form else 'application/json'})
+              req = url.Request('http://127.0.0.1:8000/api/v1'+path, method='PUT' if path=='/admin/payment/settings' and data is not None else None, data=data, headers={'Authorization':'Bearer '+token,'Content-Type':'application/x-www-form-urlencoded' if form else 'application/json'})
               with url.urlopen(req,timeout=10) as r: return r.read().decode().strip() if form else json.load(r)
           token=''
           token=api('/auth/login', {'email':os.environ['DEFAULT_ADMIN_EMAIL'],'password':os.environ['DEFAULT_ADMIN_PASSWORD'],'device_id':'checkout-release'})['access_token']
