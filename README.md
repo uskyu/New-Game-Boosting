@@ -117,37 +117,18 @@ The platform is built with FastAPI, Vue 3, MySQL 8 and Docker Compose. It suppor
 | 数据库 | MySQL 8（utf8mb4）|
 | 部署 | Docker Compose（MySQL + 后端 + 前端，一键起）|
 
-## 仓库与镜像
+## 仓库与容器镜像 / Repository & Container Images
 
-本仓库在两个平台同步维护，各有分工：
+项目统一在 [GitHub · uskyu/New-Game-Boosting](https://github.com/uskyu/New-Game-Boosting) 维护，作为源码托管、社区协作及 CI 构建入口。
 
-| 平台 | 地址 | 角色 |
-|---|---|---|
-| GitHub | [`uskyu/New-Game-Boosting`](https://github.com/uskyu/New-Game-Boosting) | 代码托管、CI 校验、社区入口 |
-| CNB（腾讯云原生构建） | [`uskyu/New-game-platform-api`](https://cnb.cool/uskyu/New-game-platform-api) | 主开发环境、国内镜像构建 |
-
-两边都会在 `main` 推送时跑完整测试（后端 pytest + 前端 vitest/build）并构建镜像。
-
-### 镜像地址
-
-国内拉取优先用 CNB 制品库（拉取速度取决于网络环境）：
-
-```bash
-docker login docker.cnb.cool -u cnb  # 根据提示输入 CNB 访问令牌
-
-docker pull docker.cnb.cool/uskyu/new-game-platform-api/game-boosting-platform-backend:latest
-docker pull docker.cnb.cool/uskyu/new-game-platform-api/game-boosting-platform-frontend:latest
-```
-
-GitHub Container Registry（海外 / 备用）：
+### GitHub Container Registry (GHCR)
 
 ```bash
 docker pull ghcr.io/uskyu/game-boosting-platform-backend:latest
 docker pull ghcr.io/uskyu/game-boosting-platform-frontend:latest
 ```
 
-> 镜像名沿用 `game-boosting-platform-*` 前缀，与仓库名不一致是有意的：生产 `.env` 里 pin 的是
-> `sha-<commit>` 标签，改名会打断既有部署链路。
+> 为兼容现有部署，容器镜像继续沿用 `game-boosting-platform-*` 命名。生产环境建议固定使用经过验证的 `sha-<commit>` 镜像标签，而非直接跟随 latest。
 
 ## 快速开始
 
