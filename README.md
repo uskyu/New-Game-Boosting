@@ -1,12 +1,42 @@
-# 游戏派单平台 · Game Boosting Platform
+# New Game Boosting — 开源游戏代练派单管理系统
 
-> 多名额派单，先到先得抢单，老板自己审核结算，钱包提现，争议处理，实时聊天。
+**New Game Boosting** 是一个可自托管的全栈游戏派单、抢单及订单结算平台（Game Boosting Platform / Game Order Dispatch System），面向游戏代练工作室、陪玩团队、游戏服务商、电竞运营团队和个人老板。适用于三角洲行动（Delta Force）等游戏服务场景，也可通过后台游戏管理配置其他游戏。
 
-游戏派单平台是一套可自己部署的**游戏代练派单系统**，给个人老板和小团队用：老板发单并托管资金，打手抢名额、干活、提交交付，老板审核后自动结算到打手钱包，打手提现，管理员逐笔人工打款——每一分钱都有流水可查。
+老板发布订单并冻结订单资金，打手在订单大厅抢单、提交交付凭证，老板或管理员审核，系统按名额结算到打手钱包，最后由打手申请提现、管理员人工打款。覆盖从接单到交付及财务对账的完整业务流程。
 
-## 关键词 / SEO
+[快速部署](#快速开始) · [核心功能](#核心功能--features) · [资金安全](#资金安全设计) · [技术栈](#技术栈) · [English overview](#english-overview)
 
-`game boosting` · `order dispatch` · 派单 · 代练 · 陪玩 · `Delta Force` 三角洲行动 · 抢单结算 · 钱包账本 · 资金托管 · 提现 · 争议处理
+## 适用场景 / Use Cases
+
+- **游戏代练派单平台**：工作室发布代练订单，多个打手抢单、交单和结算。
+- **游戏陪玩接单系统**：通过订单大厅、接单审核、聊天及评价管理服务人员。
+- **游戏服务工作室管理系统**：集中管理用户、打手资质、订单、收入、钱包和提现记录。
+- **多游戏订单管理平台**：通过游戏分类及订单配置管理不同游戏服务业务。
+
+## 核心功能 / Features
+
+| 模块 | 功能 |
+| --- | --- |
+| 游戏订单管理 (Order Management) | 发单、多名额订单、订单状态跟踪、管理员指派、取消及争议处理 |
+| 抢单大厅 (Order Dispatch & Claiming) | 先到先得抢单、接单名额并发控制、接单额度、接单人机验证及反自动化限流 |
+| 打手管理 (Booster Management) | 注册、打手资质审核、证明截图、接单权限与额度管理 |
+| 交付与审核 (Delivery & Review) | 每个名额独立交付与审核，支持管理员介入及按时效自动结算 |
+| 资金托管 (Fund Escrow) | 发单时冻结订单所需余额、审核后按名额结算、可配置平台抽佣 |
+| 钱包与账本 (Wallet & Ledger) | 充值、可用余额、冻结金额、累计收入、累计提现、资金变动流水 |
+| 提现管理 (Payout Management) | 支付宝、微信、银行卡收款信息；提现审核、线下人工打款登记、驳回解冻 |
+| 支付与对账 (Payment Reconciliation) | 充值支付、支付续付、回调对账与支付诊断，避免不明状态下重复支付 |
+| 运营后台 (Admin Dashboard) | 用户管理、订单干预、游戏管理、钱包调账、收入趋势、游戏分布与打手排行 |
+| 即时通信 (Real-time Messaging) | WebSocket 聊天、客服沟通、站内通知、双向评价及信誉分 |
+| 登录与安全 (Auth & Security) | JWT 双令牌、角色权限、注册验证码；可配置微信扫码登录及第三方接单人机验证 |
+| AI 需求解析 (AI Integration) | 可选 DeepSeek API，用于辅助解析游戏服务需求 |
+
+> 平台是游戏服务的订单、人员和财务管理工具，不提供游戏外挂、自动代打或游戏本身的运行服务。运营时应遵守相应游戏及支付服务的适用规则。
+
+## English Overview
+
+New Game Boosting is a self-hosted, full-stack game boosting order management and dispatch platform for gaming service businesses and boosting studios. It includes a multi-slot order marketplace, booster assignment and claim management, proof-based delivery and review, wallet escrow and settlement, withdrawal approval, payment reconciliation, real-time chat, and an administration dashboard.
+
+The platform is built with FastAPI, Vue 3, MySQL 8 and Docker Compose. It supports configurable game categories and is suitable for managing services such as Delta Force boosting orders and other gaming-service workflows. Payout approval and recording are supported; actual payouts are handled manually by administrators.
 
 ## 核心流程
 
@@ -35,11 +65,11 @@
 
 订单状态：`待接单 PENDING → 进行中 LOCKED → 待确认 DELIVERED → 已完成 COMPLETED / 争议中 DISPUTED / 已取消 CANCELLED`。
 
-## 功能列表
+## 功能详解 / Detailed Features
 
 ### 派单与抢单
 
-- 老板发单可设**多个名额**（`max_claims`）；打手**先到先得**抢名额，数据库行锁 + 名额并发控制——同一个名额绝不会被两个人抢到
+- 老板发单可设**多个名额**（`max_claims`）；打手**先到先得**抢名额，数据库行锁 + 名额并发控制——用于避免同一个名额被重复认领
 - 发单即**全额托管**：`单价 × 名额` 先从老板钱包冻结，余额不足发不了单
 - 管理员可把订单**直接指派**给指定打手（校验角色、状态、接单额度）
 - 每个名额独立生命周期：**已接单 CLAIMED → 已交付 DELIVERED → 已结算 SETTLED**
@@ -48,7 +78,7 @@
 ### 结算
 
 - 审核通过后**同一事务内结算**：打手余额 += 订单收入
-- **不抽佣**：`COMMISSION_RATE = 0.0`——打手拿全额
+- **可配置平台抽佣**：`COMMISSION_RATE = 0.0` 为默认值，即打手拿全额
 - `(order_id, type)` 唯一约束 + SAVEPOINT 保证**订单只入账一次**，并发确认也不会重复结算
 - 金额全程 `Decimal` 运算，每次余额变动都写**不可变流水**（变动前后余额快照、操作人、备注）
 
@@ -69,8 +99,10 @@
 
 ### 平台能力
 
-- **注册图形验证码**，防脚本批量刷号
+- **注册图形验证码**，降低脚本批量刷号风险
 - JWT 双令牌认证 + 自动刷新；三角色（用户 / 打手 / 管理员）
+- **接单安全**：支持接单场景第三方人机验证、图形验证码及大厅/接单相关限流；第三方验证需自行配置
+- **可选微信扫码登录**：需配置微信开放平台应用及授权回调域
 - **实时聊天**（WebSocket），订单双方 + 客服都可聊
 - **站内通知**：接单、交付、结算、提现全有通知
 - **管理后台**：用户 / 订单 / 收入趋势、游戏分布、打手排行，打手资质审核（证明截图上传 + 接单额度设置），订单干预，提现处理，钱包手动调账（充值 / 扣减），游戏管理
@@ -91,17 +123,17 @@
 
 | 平台 | 地址 | 角色 |
 |---|---|---|
-| GitHub | [`uskyu/New-game-platform-api`](https://github.com/uskyu/New-game-platform-api) | 代码托管、CI 校验、社区入口 |
+| GitHub | [`uskyu/New-Game-Boosting`](https://github.com/uskyu/New-Game-Boosting) | 代码托管、CI 校验、社区入口 |
 | CNB（腾讯云原生构建） | [`uskyu/New-game-platform-api`](https://cnb.cool/uskyu/New-game-platform-api) | 主开发环境、国内镜像构建 |
 
 两边都会在 `main` 推送时跑完整测试（后端 pytest + 前端 vitest/build）并构建镜像。
 
 ### 镜像地址
 
-国内拉取优先用 CNB 制品库（速度快，实测 ~88MB/s）：
+国内拉取优先用 CNB 制品库（拉取速度取决于网络环境）：
 
 ```bash
-docker login docker.cnb.cool -u cnb -p <你的 CNB 访问令牌>
+docker login docker.cnb.cool -u cnb  # 根据提示输入 CNB 访问令牌
 
 docker pull docker.cnb.cool/uskyu/new-game-platform-api/game-boosting-platform-backend:latest
 docker pull docker.cnb.cool/uskyu/new-game-platform-api/game-boosting-platform-frontend:latest
@@ -122,16 +154,22 @@ docker pull ghcr.io/uskyu/game-boosting-platform-frontend:latest
 ### Docker Compose（推荐）
 
 ```bash
-cp backend/.env.example backend/.env   # 改：数据库、SECRET_KEY、管理员密码
-docker compose up -d --build           # 首次启动自动执行数据库迁移
+git clone https://github.com/uskyu/New-Game-Boosting.git
+cd New-Game-Boosting
+cp .env.example .env                   # 修改数据库密码、SECRET_KEY、管理员密码等
+docker compose pull
+docker compose up -d                    # 首次启动自动执行数据库迁移
+docker compose ps
 ```
 
 | 服务 | 地址 |
 |---|---|
 | 前端 | http://localhost |
-| 后端 API | http://localhost:8000 |
-| Swagger 文档 | http://localhost:8000/api/v1/docs |
-| 健康检查 | http://localhost:8000/health |
+| 后端 API | Compose 内部服务（端口 8000） |
+| Swagger 文档 | 后端服务的 `/api/v1/docs` |
+| 健康检查 | 后端服务的 `/health` |
+
+> 默认前端绑定宿主机回环地址，生产对外服务应配置反向代理与 HTTPS。后端和 MySQL 不需要直接公开端口。Compose 读取仓库根目录的 `.env`；本地开发后端使用 `backend/.env`。
 
 ### 本地开发
 
@@ -149,7 +187,7 @@ npm ci
 npm run dev            # http://localhost:3000，/api 代理到 8000
 ```
 
-### 环境变量（backend/.env）
+### 常用环境变量（本地开发 backend/.env）
 
 | 变量 | 说明 |
 |---|---|
@@ -168,8 +206,8 @@ npm run dev            # http://localhost:3000，/api 代理到 8000
 ## 资金安全设计
 
 - **幂等结算**：入账靠数据库唯一约束，重复确认不会二次入账
-- **行级锁**：所有余额变动 `SELECT ... FOR UPDATE`，并发提现不可能透支
-- **冻结模型**：提现申请即冻结，驳回自动解冻，打款扣减冻结——任何时刻账实相符
+- **行级锁**：所有余额变动 `SELECT ... FOR UPDATE`，用于防止并发提现导致透支
+- **冻结模型**：提现申请即冻结，驳回自动解冻，打款扣减冻结——用于保持账本与余额的一致性
 - **完整流水**：`wallet_transactions` 记录每笔变动的类型、金额、前后余额、关联订单 / 提现单、操作人
 - **权限隔离**：资金接口全部要登录，管理员接口独立鉴权
 
@@ -178,12 +216,17 @@ npm run dev            # http://localhost:3000，/api 代理到 8000
 ```bash
 cd backend
 .venv/Scripts/pip install -r requirements-dev.txt
-.venv/Scripts/python -m pytest tests/ -v        # 约 100 用例（含资金域：托管、结算、钱包、提现、多名额）
+.venv/Scripts/python -m pytest tests/ -v        # 含资金域：托管、结算、钱包、提现、多名额
 cd ../frontend
-npm test                                         # 约 27 用例
+npm test
 ```
 
 > 测试会创建并重建独立的 `game_boosting_test` 数据库，千万别指向生产库。
+
+
+## 相关主题 / Discoverability
+
+游戏派单系统 · 游戏代练平台 · 游戏抢单系统 · 电竞派单 · 游戏陪玩管理系统 · 游戏工作室管理 · 订单结算 · 三角洲行动派单 · Game Boosting Software · Game Boosting Management System · Order Dispatch System · Booster Management · Self-hosted Gaming Service Platform · Wallet and Payout Management
 
 ## 商用授权
 
