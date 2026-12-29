@@ -1,5 +1,6 @@
 """Post-commit WebSocket events for order state changes."""
 
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
@@ -18,6 +19,7 @@ async def broadcast_order_state_changed(
     status: Any,
     claim_status: Any = None,
     claimed_count: int | None = None,
+    priority_until: datetime | None = None,
 ) -> None:
     """Notify every connected client that an order's hall state changed.
 
@@ -26,6 +28,11 @@ async def broadcast_order_state_changed(
     state that was rolled back, and the broadcast never holds an order or
     database lock while sending to WebSocket clients.
     """
+    # 全站广播即使只有编号也会泄露优先单；期间由名单内客户端的大厅摘要对账。
+    if priority_until is not None:
+        until = priority_until if priority_until.tzinfo else priority_until.replace(tzinfo=timezone.utc)
+        if until > datetime.now(timezone.utc):
+            return
     data: dict[str, Any] = {
         "order_id": int(order_id),
         "status": _serialize_value(status),

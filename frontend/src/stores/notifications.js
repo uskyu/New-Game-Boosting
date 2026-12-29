@@ -16,6 +16,11 @@ export const useNotificationsStore = defineStore('notifications', () => {
   const notifications = ref([])
   const total = ref(0)
   const unreadCount = ref(0)
+  const importantCount = ref(0)
+  const normalCount = computed(() => Math.max(0, unreadCount.value - importantCount.value))
+  const important = item => item.type === 'AFTERSALES_CREATED'
+  const belongs = (item, channel) => channel === 'all' || important(item) === (channel === 'important')
+  let activeList = { channel: 'all', page: 1, unread_only: false }
   const loading = ref(false)
   const error = ref(null)
   // Monotonic signal for views that need to react to a newly received order.
@@ -55,7 +60,8 @@ export const useNotificationsStore = defineStore('notifications', () => {
     const realtimeExtras = page === 1
       ? [...pendingRealtimeNotifications.values()].filter((item) => !fetchedIds.has(String(item.id)))
       : []
-    const merged = [...fetched, ...realtimeExtras]
+    const merged = [...realtimeExtras, ...fetched].filter(item => belongs(item, activeList.channel)
+      && (!activeList.unread_only || !item.is_read))
     pendingRealtimeNotifications.forEach((item, id) => {
       if (fetchedIds.has(id)) pendingRealtimeNotifications.delete(id)
     })
@@ -80,7 +86,14 @@ export const useNotificationsStore = defineStore('notifications', () => {
       page: options.page || 1,
       page_size: options.pageSize || 20,
       unread_only: options.unreadOnly || false,
+      channel: options.channel || 'all',
     }
+    if (params.channel !== activeList.channel) {
+      notifications.value = []
+      total.value = 0
+    }
+    activeList = params
+    pendingRealtimeNotifications.clear()
 
     try {
       const response = await api.get('/notifications', { params })
@@ -101,7 +114,7 @@ export const useNotificationsStore = defineStore('notifications', () => {
         })
       }
       total.value = response.data.total || 0
-      unreadCount.value = response.data.unread_count || 0
+      if (params.channel === 'all') unreadCount.value = response.data.unread_count || 0
       return { success: true, data: { ...response.data, items: mergedItems } }
     } catch (err) {
       if (!isCurrentRequest(context)) return { success: false, stale: true, error: err.message }
@@ -121,6 +134,7 @@ export const useNotificationsStore = defineStore('notifications', () => {
         return { success: true, stale: true }
       }
       unreadCount.value = response.data.count || 0
+      importantCount.value = response.data.important_count || 0
       return { success: true }
     } catch (err) {
       return isCurrentRequest(context, options)
@@ -131,15 +145,20 @@ export const useNotificationsStore = defineStore('notifications', () => {
 
   async function markRead(notificationId) {
     const context = captureRequestContext()
-    const requestSeq = ++mutationRequestSeq
+    const item = notifications.value.find((n) => n.id === notificationId)
     try {
       await api.post(`/notifications/${notificationId}/read`)
-      if (requestSeq !== mutationRequestSeq || !isCurrentRequest(context)) return { success: true, stale: true }
-      const item = notifications.value.find((n) => n.id === notificationId)
+      if (!isCurrentRequest(context)) return { success: true, stale: true }
       if (item && !item.is_read) {
         item.is_read = true
         item.read_at = new Date().toISOString()
+        unreadRequestSeq += 1
         unreadCount.value = Math.max(0, unreadCount.value - 1)
+        if (important(item)) importantCount.value = Math.max(0, importantCount.value - 1)
+        if (activeList.unread_only && notifications.value.includes(item)) {
+          notifications.value = notifications.value.filter(n => n.id !== notificationId)
+          total.value = Math.max(0, total.value - 1)
+        }
       }
       return { success: true }
     } catch (err) {
@@ -147,17 +166,20 @@ export const useNotificationsStore = defineStore('notifications', () => {
     }
   }
 
-  async function markAllRead() {
+  async function markAllRead(channel = 'all') {
     const context = captureRequestContext()
     const requestSeq = ++mutationRequestSeq
     try {
-      await api.post('/notifications/read-all')
+      await api.post('/notifications/read-all', null, { params: { channel } })
       if (requestSeq !== mutationRequestSeq || !isCurrentRequest(context)) return { success: true, stale: true }
-      notifications.value.forEach((n) => {
+      notifications.value.filter(n => belongs(n, channel)).forEach((n) => {
         n.is_read = true
         n.read_at = n.read_at || new Date().toISOString()
       })
-      unreadCount.value = 0
+      if (channel === 'important') unreadCount.value = normalCount.value
+      else unreadCount.value = channel === 'normal' ? importantCount.value : 0
+      if (channel !== 'normal') importantCount.value = 0
+      await fetchUnreadCount()
       return { success: true }
     } catch (err) {
       return isCurrentRequest(context) ? { success: false, error: err.message } : { success: false, stale: true, error: err.message }
@@ -185,7 +207,7 @@ export const useNotificationsStore = defineStore('notifications', () => {
         : isNewOrderNotification(payload)
           ? 'new-order'
           : null
-    if (!sound) return
+    if (!sound && !important(payload)) return
     // 「新单播报」个人开关默认开启（键缺失 = 开）：只静音新订单语音，
     // toast 与卡片照常显示；被接手 / 取消申请 / 聊天提示音不受影响。
     if (sound === 'new-order' && settings.new_order_sound === false) {
@@ -237,10 +259,16 @@ export const useNotificationsStore = defineStore('notifications', () => {
       return false
     }
     receivedIds.add(id)
-    pendingRealtimeNotifications.set(id, payload)
-    notifications.value.unshift(payload)
-    if (!payload.is_read) unreadCount.value += 1
-    total.value += 1
+    if (belongs(payload, activeList.channel) && (!activeList.unread_only || !payload.is_read)) {
+      if (loading.value) pendingRealtimeNotifications.set(id, payload)
+      if (activeList.page === 1) notifications.value.unshift(payload)
+      total.value += 1
+    }
+    if (!payload.is_read) {
+      unreadRequestSeq += 1
+      unreadCount.value += 1
+      if (important(payload)) importantCount.value += 1
+    }
     refreshPublishPermissionAfterReview(payload)
     return true
   }
@@ -256,6 +284,8 @@ export const useNotificationsStore = defineStore('notifications', () => {
     notifications.value = []
     total.value = 0
     unreadCount.value = 0
+    importantCount.value = 0
+    activeList = { channel: 'all', page: 1, unread_only: false }
     newOrderNotificationVersion.value = 0
     loading.value = false
     error.value = null
@@ -265,6 +295,8 @@ export const useNotificationsStore = defineStore('notifications', () => {
     notifications,
     total,
     unreadCount,
+    normalCount,
+    importantCount,
     loading,
     error,
     newOrderNotificationVersion,

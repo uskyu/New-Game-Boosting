@@ -1,7 +1,8 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
+import AfterSaleStatusModal from '@/components/AfterSaleStatusModal.vue'
 import ChatConversationList from '@/components/chat/ChatConversationList.vue'
 import ChatUnreadBadge from '@/components/chat/ChatUnreadBadge.vue'
 import CompactPagination from '@/components/CompactPagination.vue'
@@ -14,7 +15,11 @@ const router = useRouter()
 const chatStore = useChatStore()
 const notifStore = useNotificationsStore()
 
-const activeTab = ref(route.query.tab === 'notifications' ? 'notifications' : 'chat')
+const activeTab = computed(() => ['notifications', 'important'].includes(route.query.tab) ? route.query.tab : 'chat')
+const channel = computed(() => activeTab.value === 'important' ? 'important' : 'normal')
+const sale = ref(null)
+const showSale = ref(false)
+const actionError = ref('')
 const notifPage = ref(1)
 const showUnreadOnly = ref(false)
 
@@ -27,7 +32,7 @@ const chatLoadingMore = computed(() => Boolean(chatStore.conversationsLoadingMor
 
 const notifications = computed(() => notifStore.notifications)
 const notifTotal = computed(() => notifStore.total)
-const notifUnread = computed(() => Number(notifStore.unreadCount || 0))
+const notifUnread = computed(() => channel.value === 'important' ? notifStore.importantCount : notifStore.normalCount)
 const notifLoading = computed(() => notifStore.loading)
 const notifPageCount = computed(() => {
   const pageCount = Math.ceil(Number(notifTotal.value) / 20)
@@ -41,6 +46,8 @@ const notifUnreadSummary = computed(() => (
 ))
 
 const NOTIFICATION_TYPE_META = {
+  AFTERSALES_CREATED: { icon: '❗', label: '新售后' },
+  AFTERSALES_RESOLVED: { icon: '📋', label: '售后结果' },
   ORDER_ACCEPTED: { icon: '📋', label: '接单通知' },
   ORDER_DELIVERED: { icon: '📦', label: '交付通知' },
   ORDER_CONFIRMED: { icon: '✅', label: '完成通知' },
@@ -75,7 +82,6 @@ function formatTime(dateStr) {
 }
 
 function switchTab(tab) {
-  activeTab.value = tab
   router.replace({ query: { ...route.query, tab } })
 }
 
@@ -89,7 +95,9 @@ async function loadMoreChat() {
 
 async function loadNotifPage(p = 1) {
   notifPage.value = p
-  await notifStore.fetchNotifications({ page: p, unreadOnly: showUnreadOnly.value })
+  actionError.value = ''
+  const result = await notifStore.fetchNotifications({ page: p, unreadOnly: showUnreadOnly.value, channel: channel.value })
+  if (!result.success && !result.stale) actionError.value = result.error
 }
 
 async function toggleUnreadFilter() {
@@ -99,21 +107,36 @@ async function toggleUnreadFilter() {
 
 async function handleNotifClick(n) {
   if (!n.is_read) {
-    await notifStore.markRead(n.id)
+    const result = await notifStore.markRead(n.id)
+    if (!result.success) actionError.value = result.error
   }
-  if (n.link) {
+  const order = n.type === 'AFTERSALES_CREATED' && n.link?.match(/^\/orders\/(\d+)$/)
+  if (order) {
+    sale.value = { orderId: Number(order[1]), id: n.ref_id }
+    showSale.value = true
+  } else if (n.link) {
     router.push(n.link)
   }
 }
 
 async function handleMarkAllRead() {
-  await notifStore.markAllRead()
+  const selected = channel.value
+  const result = await notifStore.markAllRead(selected)
+  if (selected !== channel.value) return
+  if (!result.success) actionError.value = result.error
+  else await loadNotifPage(1)
 }
+
+watch(activeTab, tab => {
+  showUnreadOnly.value = false
+  if (tab !== 'chat') loadNotifPage(1)
+})
 
 onMounted(async () => {
   await Promise.all([
     chatStore.fetchConversations(),
     chatStore.fetchUnreadSummary(),
+    notifStore.fetchUnreadCount(),
     loadNotifPage(1),
   ])
 })
@@ -121,10 +144,10 @@ onMounted(async () => {
 
 <template>
   <div class="page-shell message-center-page">
-    <section class="surface-card message-center-toolbar p-4 sm:p-5" aria-label="消息中心工具栏">
+    <section class="surface-card message-center-toolbar p-2 sm:p-5" aria-label="消息中心工具栏">
       <div class="message-center-toolbar-scroll">
         <div class="message-center-toolbar-row">
-          <h1 class="shrink-0 text-base font-semibold text-ink-1 sm:text-lg">消息中心</h1>
+          <h1 class="sr-only shrink-0 text-base md:not-sr-only font-semibold text-ink-1 sm:text-lg">消息中心</h1>
 
           <div class="tab-bar message-center-tabs" role="group" aria-label="消息中心分类">
             <button
@@ -145,7 +168,13 @@ onMounted(async () => {
               @click="switchTab('notifications')"
             >
               <span>通知</span>
-              <ChatUnreadBadge :count="notifUnread" />
+              <ChatUnreadBadge :count="notifStore.normalCount" />
+            </button>
+            <button type="button" class="message-center-tab flex items-center gap-1.5"
+              :class="activeTab === 'important' ? 'tab-pill-active' : 'tab-pill'"
+              :aria-pressed="activeTab === 'important'" @click="switchTab('important')">
+              <span>重要通知</span>
+              <ChatUnreadBadge :count="notifStore.importantCount" />
             </button>
           </div>
 
@@ -156,37 +185,40 @@ onMounted(async () => {
             {{ formatCount(chatTotal) }} 个对话
           </span>
           <span
-            v-else-if="activeTab === 'notifications'"
+            v-else-if="activeTab !== 'chat'"
             class="hidden shrink-0 text-xs text-ink-3 md:inline-flex"
           >
             {{ formatCount(notifTotal) }} 条通知 · {{ notifUnreadSummary }}
           </span>
 
-          <template v-if="activeTab === 'notifications'">
+          <template v-if="activeTab !== 'chat'">
             <button
               type="button"
-              class="btn-ghost message-center-action !px-3"
+              class="btn-ghost message-center-action md:!px-3"
               :class="showUnreadOnly ? 'ring-1 ring-primary' : ''"
               :aria-pressed="showUnreadOnly"
               @click="toggleUnreadFilter"
             >
-              {{ showUnreadOnly ? '查看全部' : '只看未读' }}
+              <span class="sr-only md:not-sr-only">{{ showUnreadOnly ? '查看全部' : '只看未读' }}</span>
+              <svg class="h-5 w-5 md:hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M3 5h18l-7 8v6l-4 2v-8Z"/></svg>
             </button>
             <button
               v-if="notifUnread > 0"
               type="button"
-              class="btn-secondary message-center-action !px-3"
+              class="btn-secondary message-center-action md:!px-3"
               @click="handleMarkAllRead"
             >
-              全部已读
+              <span class="sr-only md:not-sr-only">全部已读</span>
+              <svg class="h-5 w-5 md:hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m2 12 5 5L17 7M10 15l3 3L23 8"/></svg>
             </button>
           </template>
           <router-link
             v-else
             to="/orders"
-            class="btn-ghost message-center-action !px-3"
+            class="btn-ghost message-center-action md:!px-3"
           >
-            返回订单
+            <span class="sr-only md:not-sr-only">返回订单</span>
+            <svg class="h-5 w-5 md:hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M5 6h14v15H5zM9 6V3h6v3M8 11h8M8 15h6"/></svg>
           </router-link>
         </div>
       </div>
@@ -215,7 +247,8 @@ onMounted(async () => {
     </template>
 
     <!-- Notifications Tab -->
-    <template v-if="activeTab === 'notifications'">
+    <template v-if="activeTab !== 'chat'">
+      <p v-if="actionError" role="alert" class="message-error">{{ actionError }} <button @click="loadNotifPage(notifPage)">重试</button></p>
       <section v-if="notifLoading" class="space-y-2" aria-busy="true">
         <div v-for="n in 5" :key="`notif-skeleton-${n}`" class="message-notification-skeleton">
           <div class="skeleton h-6 w-6 shrink-0 !rounded-full"></div>
@@ -232,7 +265,7 @@ onMounted(async () => {
       <section v-else-if="notifications.length === 0" class="empty-state !py-14">
         <div class="empty-state__icon" aria-hidden="true">🔔</div>
         <h2 class="empty-state__title">暂无通知</h2>
-        <p class="empty-state__copy">订单进展和系统公告都会推送到这里。</p>
+        <p class="empty-state__copy">{{ channel === 'important' ? '新发起的售后申请会显示在这里。' : '订单进展和系统公告都会推送到这里。' }}</p>
       </section>
 
       <section v-else class="space-y-2">
@@ -271,5 +304,6 @@ onMounted(async () => {
         @change="loadNotifPage"
       />
     </template>
+    <AfterSaleStatusModal v-model="showSale" viewer-role="booster" :order-id="sale?.orderId" :after-sale-id="sale?.id" />
   </div>
 </template>

@@ -12,7 +12,7 @@ export function paymentMode(status) {
 }
 
 export function canWithdraw(status) {
-  return status?.enabled === true && status.state === 'set'
+  return status?.enabled === true && status.state === 'set' && !status.withdrawal_ban_reason
 }
 
 export function paymentInputError(value) {

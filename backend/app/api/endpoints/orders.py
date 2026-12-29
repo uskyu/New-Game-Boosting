@@ -68,7 +68,7 @@ from app.schemas.order import (
     MyOrderClaimListResponse,
 )
 from app.schemas.user import MessageResponse
-from app.services import captcha_service, human_verify_service
+from app.services import captcha_service, human_verify_service, priority_service
 from app.services.ai_service import LLMService, get_llm_service
 from app.services.blacklist_service import (
     ACCEPT_BLOCKED_DETAIL,
@@ -339,12 +339,9 @@ async def _apply_accept_window(
         response.accept_blocked_reason = None
         if not deposit_enabled:
             continue
-        response.accept_wait_seconds = wait_seconds
-        if wait_seconds > 0 and response.created_at is not None:
-            created = response.created_at
-            if created.tzinfo is None:
-                created = created.replace(tzinfo=timezone.utc)
-            response.accept_available_at = created + timedelta(seconds=wait_seconds)
+        response.accept_wait_seconds = 0 if priority_service.is_exclusive(order, now) else wait_seconds
+        if response.accept_wait_seconds > 0 and response.created_at is not None:
+            response.accept_available_at = priority_service.opens_at(order, wait_seconds, now)
 
 
 # 「申请取消中」筛选值：与 OrderStatus / ClaimLifecycleStatus 正交，
@@ -1026,16 +1023,14 @@ async def get_accept_captcha(
     # accept_order 才 403，用户会先解完一次验证码再被告知没资格。检测口径与
     # accept_order.check_min_deposit 完全一致（同一 service 方法）。
     _order_service = get_order_service(db)
+    await priority_service.ensure_available(db, order, current_user.id)
     if order.min_deposit_required is not None:
         booster_balance = await _order_service.booster_deposit_balance(current_user.id)
         _order_service.check_min_deposit(order, booster_balance)
 
     deposit_on, wait_seconds = await _order_service.accept_window_wait(current_user)
     if deposit_on and wait_seconds > 0:
-        published_at = order.created_at
-        if published_at.tzinfo is None:
-            published_at = published_at.replace(tzinfo=timezone.utc)
-        opens_at = published_at + timedelta(seconds=wait_seconds)
+        opens_at = priority_service.opens_at(order, wait_seconds, datetime.now(timezone.utc))
         # 上面两次查库可能花掉几十毫秒；闸门判断用最新时间，避免用户正好
         # 在开放瞬间点击却因为旧 now 被判“还需等待 1 秒”。
         gate_now = datetime.now(timezone.utc)
@@ -1506,13 +1501,13 @@ async def accept_order(
     # 这里**只取列、不取 ORM 实例**：若用 db.get(Order, ...)，订单对象会进入
     # session 的 identity map；随后 accept_order 里 with_for_update() 拿到的是
     # 同一个缓存实例，属性仍是锁前的旧值（claimed_count=0），并发接单会全部
-    # 判定「还有名额」而同时成功。只查 designated_booster_id 就能避开这个坑。
-    designated_booster_id = (
-        await db.execute(
-            select(Order.designated_booster_id).where(Order.id == order_id)
-        )
-    ).scalar_one_or_none()
-    designated_only = designated_booster_id is not None
+    # 判定「还有名额」而同时成功。这里只读权限判断所需的标量。
+    gate = (await db.execute(select(
+        Order.designated_booster_id, Order.priority_until, Order.user_id,
+    ).where(Order.id == order_id))).one_or_none()
+    if gate is not None:
+        await priority_service.ensure_available(db, gate, current_user.id)
+    designated_only = gate is not None and gate.designated_booster_id is not None
     accept_mode = human_verify_service.effective_accept_captcha_mode(setting)
     captcha_issued_at = None
     captcha_elapsed_ms = None
@@ -1587,6 +1582,7 @@ async def accept_order(
     await db.refresh(order)
     await broadcast_order_state_changed(
         order_id=order.id,
+        priority_until=getattr(order, "priority_until", None),
         status=order.status,
         claim_status=order.claim_status,
         claimed_count=order.claimed_count,
@@ -1649,6 +1645,7 @@ async def deliver_order(
     await db.refresh(claim)
     await broadcast_order_state_changed(
         order_id=order.id,
+        priority_until=getattr(order, "priority_until", None),
         status=order.status,
         claim_status=order.claim_status,
         claimed_count=order.claimed_count,
@@ -1715,6 +1712,7 @@ async def confirm_order(
 
     await broadcast_order_state_changed(
         order_id=order.id,
+        priority_until=getattr(order, "priority_until", None),
         status=order.status,
         claim_status=order.claim_status,
         claimed_count=order.claimed_count,
@@ -1774,6 +1772,7 @@ async def cancel_order(
 
     await broadcast_order_state_changed(
         order_id=order.id,
+        priority_until=getattr(order, "priority_until", None),
         status=order.status,
         claim_status=order.claim_status,
         claimed_count=order.claimed_count,
@@ -1920,6 +1919,7 @@ async def decide_order_cancel_request(
         )
         await broadcast_order_state_changed(
             order_id=order.id,
+            priority_until=getattr(order, "priority_until", None),
             status=order.status,
             claim_status=order.claim_status,
             claimed_count=order.claimed_count,
@@ -2065,6 +2065,7 @@ async def dispute_order(
 
     await broadcast_order_state_changed(
         order_id=order.id,
+        priority_until=getattr(order, "priority_until", None),
         status=order.status,
         claim_status=order.claim_status,
         claimed_count=order.claimed_count,
@@ -2112,6 +2113,7 @@ async def claim_control(order_id: int, payload: ClaimControlRequest, current_use
     order = await get_order_service(db).claim_control(order_id, payload.action, current_user)
     await broadcast_order_state_changed(
         order_id=order.id,
+        priority_until=getattr(order, "priority_until", None),
         status=order.status,
         claim_status=order.claim_status,
         claimed_count=order.claimed_count,

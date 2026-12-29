@@ -159,6 +159,7 @@ class OrderCreate(BaseModel):
 
     description_raw: str | None = Field(default=None, max_length=2000, description="原始需求描述")
     max_claims: int = Field(default=1, ge=1, le=100)
+    priority_seconds: int = Field(default=0, ge=0, le=86400, strict=True, description="优先接单时长（秒），0 关闭")
     # 指定派单（v1）：点名一个接单人，且必须只有 1 个名额。
     designated_booster_id: int | None = Field(
         default=None,
@@ -669,6 +670,7 @@ class OrderResponse(BaseModel):
     service_type: str | None = Field(default=None, description="服务类型")
     server: str | None = Field(default=None, description="游戏区服")
     priority: int = Field(description="优先级")
+    priority_until: datetime | None = Field(default=None, description="剩余名额公开时间，空表示普通单")
     notes: str | None = Field(
         default=None, description="备注（返回前已按公告同套规则清洗的安全HTML）"
     )
@@ -797,7 +799,7 @@ class OrderResponse(BaseModel):
         description="接单打手当前保证金余额（仅订单详情接口返回，其它路径为 null）",
     )
 
-    @field_serializer("deadline", "created_at", "updated_at", "locked_at", "delivered_at", "completed_at", "paid_at", "accept_available_at")
+    @field_serializer("deadline", "created_at", "updated_at", "locked_at", "delivered_at", "completed_at", "paid_at", "accept_available_at", "priority_until")
     def serialize_datetime(self, value: datetime | None) -> str | None:
         return serialize_datetime_utc(value)
 

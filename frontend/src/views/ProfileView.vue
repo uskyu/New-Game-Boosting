@@ -214,7 +214,26 @@ const profileServices = computed(() => {
       to: { name: 'blacklist' },
       tone: 'bg-danger-soft text-danger',
     })
+    items.push({
+      key: 'priority-boosters',
+      title: '优先接单名单',
+      summary: '管理可提前接单的打手',
+      icon: 'priority',
+      kind: 'link',
+      to: { name: 'priority-boosters' },
+      tone: 'bg-primary-soft text-primary',
+    })
   }
+
+  items.push({
+    key: 'my-after-sales',
+    title: '我的售后',
+    summary: '待处理与已处理的售后',
+    icon: 'afterSales',
+    kind: 'link',
+    to: { name: 'my-after-sales' },
+    tone: 'bg-info-soft text-info',
+  })
 
   items.push({
     key: 'settings',

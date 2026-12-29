@@ -8,9 +8,12 @@
 数据库相关路径用轻量的伪 session 顶替，避免触发 conftest 的全库重建。
 """
 
+import hashlib
+import json
 from decimal import Decimal
 
 import httpx
+import pytest
 
 from app.models.payment_gateway import PaymentGateway
 from app.models.recharge import RechargeOrder, RechargeStatus
@@ -157,6 +160,37 @@ async def test_code_zero_is_not_found_even_with_http_200(monkeypatch):
 
     assert result.outcome is service.QueryOutcome.NOT_FOUND
     assert "没有找到订单" in result.message
+
+
+def test_mazfu_directory_compatibility_is_scoped_to_the_original_route():
+    base = "https://www.mazfu.com/xpay/epay"
+    old = hashlib.sha256(json.dumps([base + "/submit.php", base, "12345"]).encode()).hexdigest()
+    for query in (base + "/", base + "/api.php", None):
+        gateway = _gateway(submit_url=base, query_url=query)
+        assert service.resolve_query_url(gateway) == base + "/api.php"
+        assert old in service.accepted_fingerprints(gateway)
+        assert old != service.gateway_fingerprint(gateway)
+    for gateway in (
+        _gateway(submit_url=base, query_url=base, merchant_id="other"),
+        _gateway(submit_url=base, query_url=base + "/other"),
+        _gateway(submit_url=GATEWAY_URL, query_url=base),
+    ):
+        assert old not in service.accepted_fingerprints(gateway)
+    assert service.resolve_query_url(_gateway(query_url=base)) == base
+    assert service.resolve_query_url(_gateway(query_url=GATEWAY_URL)) == GATEWAY_URL
+
+
+@pytest.mark.parametrize("extra", [{}, {"status": 1}, {"trade_no": "paid"}, {"pid": 999},
+                                   {"code": 404}, {"msg": "查询失败"}, {"out_trade_no": "other"}])
+async def test_mazfu_missing_order_is_not_a_catch_all(monkeypatch, extra):
+    base = "https://www.mazfu.com/xpay/epay"
+    handler, calls = _recorder({"code": 0, "msg": "没有找到订单信息", **extra})
+    _patch_client(monkeypatch, handler)
+    result = await service.query_gateway_order(_gateway(submit_url=base, query_url=base), "test-order")
+    assert calls[0].url.path == "/xpay/epay/api.php"
+    assert result.outcome == (service.QueryOutcome.ERROR if extra else service.QueryOutcome.NOT_FOUND)
+    other = await service.query_gateway_order(_gateway(), "test-order")
+    assert other.outcome == service.QueryOutcome.ERROR
 
 
 async def test_amount_mismatch_is_rejected(monkeypatch):

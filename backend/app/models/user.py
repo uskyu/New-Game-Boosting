@@ -136,6 +136,9 @@ class User(Base):
         server_default="0",
     )
 
+    # NULL 表示正常；限制原因只向管理员和账户本人展示。
+    withdrawal_ban_reason: Mapped[str | None] = mapped_column(String(200))
+
     can_accept: Mapped[bool] = mapped_column(
         default=True,
         nullable=False,

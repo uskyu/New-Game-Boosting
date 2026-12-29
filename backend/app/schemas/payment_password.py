@@ -13,6 +13,7 @@ class PaymentPasswordStatus(BaseModel):
     wechat_bound: bool
     change_verified: bool
     change_blocked: bool
+    withdrawal_ban_reason: str | None = None
 
 
 class PaymentPasswordChange(BaseModel):

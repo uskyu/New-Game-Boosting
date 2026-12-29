@@ -201,6 +201,7 @@ export const useOrdersStore = defineStore('orders', () => {
       order.updated_at,
       order.deadline || '',
       order.priority ?? '',
+      order.priority_until || '',
       order.accept_available_at || '',
       // 等待时间 pending → 计算完成 / 拉黑标记变化也必须触发重渲：
       // 只比 accept_available_at 时，pending 卡片在保证金关闭（两值都为 null）

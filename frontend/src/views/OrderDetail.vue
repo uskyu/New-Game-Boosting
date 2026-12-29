@@ -14,6 +14,7 @@ import OrderTimeline from '@/components/OrderTimeline.vue'
 import SignedImage from '@/components/SignedImage.vue'
 import { useAfterSalesStore } from '@/stores/afterSales'
 import { useAuthStore } from '@/stores/auth'
+import { usePriorityBoosters } from '@/composables/usePriorityBoosters'
 import { useBlacklistStore } from '@/stores/blacklist'
 import { useBoosterTagsStore } from '@/stores/boosterTags'
 import { useChatStore } from '@/stores/chat'
@@ -375,6 +376,12 @@ const canAcceptOrder = computed(() => {
 
 // ── 抢单倒计时：每秒刷新 now，基于 accept_available_at 求剩余等待秒数 ──
 const now = ref(serverNow())
+const priorityActive = computed(() => Date.parse(order.value?.priority_until) > now.value)
+watch(priorityActive, (active, previous) => {
+  if (previous && !active && order.value?.priority_until && Number(order.value.id) === Number(props.id)) {
+    ordersStore.fetchOrder(props.id, { silent: true }).catch(() => {})
+  }
+})
 let claimCountdownTimer = null
 // 服务端 400「还需等待 N 秒」时前端补一个本地等待截止：进入与 accept_available_at
 // 相同的倒计时禁用态，避免用户在闸门期内反复点按钮、反复吃 400（线上失败率 71%）。
@@ -642,6 +649,13 @@ function claimBoosterName(claim) {
 // ── 接单名单快捷拉黑（发单人/管理员）──
 // 复用 blacklist store 与 BlacklistConfirmModal，与「我的派单」列表的快捷拉黑
 // 保持同一套二次确认文案与提交逻辑。
+const priorities = usePriorityBoosters(computed(() => Boolean(isOwner.value && authStore.canPublish)))
+async function togglePriority(id) {
+  const removed = priorities.ids.value.has(id)
+  const ok = await priorities.toggle(id)
+  if (ok) successMessage.value = removed ? '已移出优先接单名单' : '已设为优先接单打手'
+  else errorMessage.value = priorities.error.value
+}
 const showBlacklistConfirm = ref(false)
 const blacklistTarget = ref(null)
 
@@ -672,7 +686,8 @@ function openBlacklistConfirmForOrderBooster() {
 }
 
 function onBlacklistBlocked(userId) {
-  successMessage.value = `已拉黑该打手（用户 #${userId}）；对方仍能看到订单，但不能接单。`
+  priorities.forget(userId)
+  successMessage.value = `已拉黑该打手（用户 #${userId}），已接订单不受影响。`
 }
 
 // 服务费拆分：后端按有效费率回显（分位四舍五入，与结算同口径）；费率 0 时不展示
@@ -1856,6 +1871,7 @@ onUnmounted(() => {
           <div class="min-w-0 space-y-3">
             <div class="flex flex-wrap items-center gap-3">
               <span class="tag">{{ order.game_name }}</span>
+              <span v-if="priorityActive" class="tag !bg-primary-soft !text-primary">【优先特权】</span>
               <span :class="heroStatusClass">{{ heroStatusLabel }}</span>
             </div>
             <p v-if="humanStatusSubtitle" class="mt-1 text-sm text-ink-2">{{ humanStatusSubtitle }}</p>
@@ -1992,6 +2008,9 @@ onUnmounted(() => {
                 :disabled="blacklistStore.isBlocked(order.booster_id)"
                 @click.stop="openBlacklistConfirmForOrderBooster"
               >{{ blacklistStore.isBlocked(order.booster_id) ? '已拉黑' : '拉黑' }}</button>
+              <button v-if="canBlacklistOrderBooster && priorities.ready.value && !blacklistStore.isBlocked(order.booster_id)"
+                type="button" class="btn-secondary !min-h-11 !px-3 !text-primary" :disabled="priorities.busy.value"
+                @click.stop="togglePriority(order.booster_id)">{{ priorities.ids.value.has(order.booster_id) ? '取消优先' : '设为优先' }}</button>
             </div>
           </div>
         </div>
@@ -2135,7 +2154,10 @@ onUnmounted(() => {
               </div>
               <p v-else-if="claim.status !== 'CLAIMED'" class="mt-2 text-xs text-ink-3">未提交交付截图</p>
             </div>
-            <div class="flex shrink-0 items-center gap-3">
+            <div class="flex flex-wrap items-center justify-end gap-2">
+              <button v-if="isOwner && claim.booster_id && priorities.ready.value && !blacklistStore.isBlocked(claim.booster_id)"
+                type="button" class="btn-secondary !min-h-11 !px-3 !text-primary" :disabled="priorities.busy.value"
+                @click.stop="togglePriority(claim.booster_id)">{{ priorities.ids.value.has(claim.booster_id) ? '取消优先' : '设为优先' }}</button>
               <!-- 发单人可直接从接单名单拉黑该打手（只影响后续接单，不追溯本单） -->
               <button
                 v-if="claim.booster_id"

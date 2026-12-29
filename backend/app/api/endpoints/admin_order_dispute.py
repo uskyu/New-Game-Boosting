@@ -53,6 +53,7 @@ async def cancel_order_dispute(
 
     await broadcast_order_state_changed(
         order_id=order.id,
+        priority_until=getattr(order, "priority_until", None),
         status=order.status,
         claim_status=order.claim_status,
         claimed_count=order.claimed_count,

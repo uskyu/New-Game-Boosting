@@ -7,6 +7,7 @@ from decimal import Decimal
 import pytest
 from sqlalchemy import func, select, update
 
+from app.models.payment_gateway import PaymentGateway
 from app.models.recharge import RechargeAttempt, RechargeOrder
 from app.models.wallet import WalletTransaction
 from app.services import recharge_checkout as checkout
@@ -213,6 +214,30 @@ async def test_switch_turned_off_during_lookup(client, purchase, registered_user
     monkeypatch.setattr(queries, "_fetch_upstream", turn_off)
     result = (await client.post(action(purchase), headers=auth_header(registered_user))).json()
     assert result["code"] == "PAY-007" and not result["params"]
+
+
+async def test_mazfu_legacy_attempt_can_resume_then_reconcile(client, purchase, registered_user, db_session, monkeypatch):
+    base = "https://www.mazfu.com/xpay/epay"
+    legacy = queries._routing_digest(base + "/submit.php", base, EPAY_ID)
+    await db_session.execute(update(PaymentGateway).where(PaymentGateway.is_active.is_(True)).values(
+        submit_url=base, query_url=base))
+    await db_session.execute(update(RechargeAttempt).where(RechargeAttempt.trade_no == purchase["trade_no"]).values(
+        gateway_fingerprint=legacy))
+    await db_session.commit()
+
+    async def lookup(url, params):
+        assert url == base + "/api.php"
+        if params["out_trade_no"] == purchase["trade_no"]:
+            return {"code": 0, "msg": "没有找到订单信息"}, ""
+        return await _unpaid(url, params)
+
+    monkeypatch.setattr(queries, "_fetch_upstream", lookup)
+    me = auth_header(registered_user)
+    retry = (await client.post(action(purchase), headers=me)).json()
+    assert retry["params"]["out_trade_no"].startswith("RCP")
+    assert (await client.post(action(purchase, "check"), headers=me)).json()["can_pay"]
+    assert (await client.post(NOTIFY_PATH, data=_notify_params(purchase["trade_no"], "100"))).text == "success"
+    assert (await client.post(action(purchase), headers=me)).json()["status"] == "SUCCESS"
 
 
 async def test_global_switch_and_gateway_change(client, purchase, registered_user, admin_user):

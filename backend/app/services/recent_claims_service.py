@@ -42,6 +42,7 @@ class RecentClaimsService:
             return [
                 OrderClaim.created_at >= start_utc,
                 OrderClaim.created_at < end_utc,
+                Order.priority_until.is_(None) | (Order.priority_until <= func.utc_timestamp()),
             ]
         raise ValueError(f"不支持的时间范围: {scope}")
 

@@ -16,12 +16,13 @@ from starlette.requests import Request
 
 from app.core.post_commit import run_after_commit
 from app.models.notification import Notification, NotificationType, UserPreference
-from app.models.order import Order
+from app.models.order import ClaimStatus, Order, OrderStatus
+from app.models.publisher_priority import PublisherPriority
 from app.models.publisher_blacklist import PublisherBlacklist
 from app.models.user import User, UserRole
 from app.schemas.notification import NotificationResponse
 from app.schemas.serializers import serialize_datetime_utc
-from app.services import active_user_registry, deposit_service
+from app.services import active_user_registry, deposit_service, priority_service
 from app.services.connection_manager import get_connection_manager
 from app.services.notification_service import get_notification_service
 from app.services.web_push import push_user_notification
@@ -91,6 +92,8 @@ class NewOrderBroadcast:
     created_at: datetime
     order_card: dict | None
     exclude_user_id: int | None
+    priority_until: datetime | None = None
+    release: bool = False
 
 
 async def deliver_new_order_notifications(job: NewOrderBroadcast) -> int:
@@ -133,7 +136,7 @@ async def deliver_new_order_notifications(job: NewOrderBroadcast) -> int:
             # 手机 WS 被系统挂起/半开时服务端可能误判离线，轮询记录是让
             # 客户端之后能通过通知中心补回这一条的关键兜底。
             online_ids = ws_online_ids | {int(uid) for uid in recent_ids}
-            if not online_ids:
+            if not online_ids and not job.release:
                 # 没有在线/近期活跃打手就不必查候选、写库；大厅仍能看到新单。
                 logger.info(
                     "New-order notification skipped order_id=%s "
@@ -144,6 +147,25 @@ async def deliver_new_order_notifications(job: NewOrderBroadcast) -> int:
                 return 0
 
         async with async_session_factory() as db:
+            exclusive = job.priority_until is not None and not job.release
+            if exclusive and not priority_service.is_exclusive(job, datetime.now(timezone.utc)):
+                return 0
+            if job.release:
+                # 领取和落通知同一事务：重启可重试，多个实例不能重复投放。
+                order = await db.scalar(select(Order).where(
+                    Order.id == job.order_id, Order.priority_release_pending.is_(True),
+                    Order.priority_until <= datetime.now(timezone.utc),
+                ).with_for_update(skip_locked=True))
+                if order is None:
+                    return 0
+                order.priority_release_pending = False
+                if (not online_ids or order.is_archived or order.designated_booster_id is not None
+                        or order.status not in (OrderStatus.PENDING, OrderStatus.LOCKED)
+                        or order.claim_status != ClaimStatus.OPEN or order.claimed_count >= order.max_claims
+                        or (order.deadline and priority_service.utc(order.deadline) <= datetime.now(timezone.utc))):
+                    await db.commit()
+                    return 0
+
             # 平台模型：管理员发单，其余活跃且允许接单的注册用户纳入通知范围。
             # 被管理员禁止接单（can_accept=False）的用户不发「新订单」通知，
             # 避免推送无法执行的抢单入口。
@@ -167,6 +189,15 @@ async def deliver_new_order_notifications(job: NewOrderBroadcast) -> int:
             else:
                 filters.append(User.id.in_(online_ids))
 
+            if exclusive:
+                filters.append(exists(select(PublisherPriority.booster_id).where(
+                    PublisherPriority.publisher_id == job.publisher_id, PublisherPriority.booster_id == User.id,
+                )))
+            if job.release:
+                filters.append(~exists(select(Notification.id).where(
+                    Notification.ref_id == job.order_id, Notification.type == NotificationType.SYSTEM_ANNOUNCEMENT,
+                    Notification.user_id == User.id,
+                )))
             result = await db.execute(select(User.id).where(*filters))
             recipient_ids = [int(uid) for uid in result.scalars().all()]
             if job.exclude_user_id is not None:
@@ -175,6 +206,8 @@ async def deliver_new_order_notifications(job: NewOrderBroadcast) -> int:
                 ]
 
             if not recipient_ids:
+                if job.release:
+                    await db.commit()
                 logger.info(
                     "New-order notification skipped order_id=%s "
                     "online_recipients=0 written=0 duration_ms=%.1f",
@@ -224,6 +257,8 @@ async def deliver_new_order_notifications(job: NewOrderBroadcast) -> int:
                 })
 
             if not values:
+                if job.release:
+                    await db.commit()
                 logger.info(
                     "New-order notification skipped order_id=%s "
                     "online_recipients=%s written=0 duration_ms=%.1f",
@@ -241,6 +276,10 @@ async def deliver_new_order_notifications(job: NewOrderBroadcast) -> int:
                 """
                 if job.order_card is None:
                     return None
+                if exclusive:
+                    priority_card = {**job.order_card, "accept_wait_seconds": 0,
+                                     "accept_available_at": None, "accept_window_pending": False}
+                    return dict.fromkeys(recipient_ids, priority_card)
                 try:
                     # 用 SAVEPOINT 包住批量读：即使查询在数据库层失败，也只
                     # 回滚这个保存点，通知仍可继续落库，不会让发单整体失败。
@@ -327,6 +366,9 @@ async def deliver_new_order_notifications(job: NewOrderBroadcast) -> int:
                 )
             )
             inserted = result.all()
+            if job.priority_until is not None:
+                intended = {item["user_id"] for item in values}
+                inserted = [row for row in inserted if row.user_id in intended]
             if len(inserted) != len(values):
                 logger.warning(
                     "New-order notification row count mismatch order_id=%s "
@@ -390,6 +432,23 @@ async def deliver_new_order_notifications(job: NewOrderBroadcast) -> int:
         return 0
 
 
+async def release_due_orders() -> None:
+    """按索引取到期订单，投放时再复核；大厅权限按时间生效，不依赖任务是否运行。"""
+    from app.db.session import async_session_factory
+
+    async with async_session_factory() as db:
+        rows = (await db.execute(select(Order.id, Order.user_id, Order.game_name, Order.priority_until).where(
+            Order.priority_release_pending.is_(True), Order.priority_until <= datetime.now(timezone.utc),
+        ).order_by(Order.priority_until, Order.id).limit(30))).all()
+    for row in rows:
+        # 不复用旧卡片，名额、图片和等待时间可能已经变化，由大厅重新取最新数据。
+        await deliver_new_order_notifications(NewOrderBroadcast(
+            order_id=row.id, publisher_id=row.user_id, game_name=row.game_name,
+            designated_booster_id=None, created_at=row.priority_until, order_card=None,
+            exclude_user_id=row.user_id, priority_until=row.priority_until, release=True,
+        ))
+
+
 async def notify_boosters_new_order(
     db: AsyncSession,
     *,
@@ -428,6 +487,7 @@ async def notify_boosters_new_order(
         publisher_id=int(order.user_id),
         game_name=order.game_name,
         designated_booster_id=order.designated_booster_id,
+        priority_until=getattr(order, "priority_until", None),
         created_at=created_at,
         order_card=order_card,
         exclude_user_id=exclude_user_id,

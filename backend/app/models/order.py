@@ -14,6 +14,7 @@ from sqlalchemy import (
     CheckConstraint,
     Enum,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     String,
@@ -94,6 +95,7 @@ class Order(Base):
 
     __tablename__ = "orders"
     __table_args__ = (
+        Index("ix_orders_priority_release", "priority_release_pending", "priority_until"),
         # 指定派单只允许 1 个名额：指定人与「唯一接单人」的语义绑定，
         # 数据库中同时兜底，防止绕过 API 的多名额指定组合。
         CheckConstraint(
@@ -121,6 +123,10 @@ class Order(Base):
         nullable=True,
         index=True,
     )
+
+    # 优先期结束后仍保留时间，普通档位等待从此时起算。通知任务不控制可见性。
+    priority_until: Mapped[datetime | None] = mapped_column(nullable=True)
+    priority_release_pending: Mapped[bool] = mapped_column(default=False, server_default="0")
 
     # 指定派单目标用户（可空）：发布时点名的接单人。不建 relationship：
     # 大厅列表高频轮询，避免每行额外 join user 表；展示用 brief 由

@@ -5,6 +5,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useSiteStore } from '@/stores/site'
 import { useOrdersStore } from '@/stores/orders'
 import { useAfterSalesStore } from '@/stores/afterSales'
+import { chatImageFilesFromClipboard } from '@/utils/chatImage'
 import { compressImageFile } from '@/utils/imageCompress'
 import { formatOrderPrice, formatPrice } from '@/utils/display'
 
@@ -85,11 +86,34 @@ function validateFile(file) {
 
 // 选图即逐张压缩并上传：成功一项入队一项，失败项给出中文原因并跳过，
 // 避免「提交时才发现某张图传不上去」。
-async function onPick(event) {
-  uploadError.value = ''
-  const list = Array.from(event.target.files || [])
+const dragging = ref(false)
+function onPick(event) {
+  const files = Array.from(event.target.files || [])
   event.target.value = ''
-  if (!list.length) return
+  return uploadProofs(files)
+}
+
+function pasteProof(event) {
+  const files = chatImageFilesFromClipboard(event.clipboardData)
+  if (!files.length || !order.value || loadingOrder.value || orderError.value) return
+  event.preventDefault()
+  uploadProofs(files)
+}
+
+function dropProof(event) {
+  dragging.value = false
+  const files = Array.from(event.dataTransfer?.files || [])
+  if (files.length) uploadProofs(files)
+  else uploadError.value = '请拖入 JPG 或 PNG 图片文件'
+}
+
+async function uploadProofs(list) {
+  if (!list.length || submitting.value || submitted.value) return
+  if (uploading.value) {
+    uploadError.value = '正在上传，请稍后再添加图片'
+    return
+  }
+  uploadError.value = ''
 
   const remaining = MAX_FILES - images.value.length
   if (remaining <= 0) {
@@ -184,8 +208,12 @@ onMounted(() => {
   loadOrder()
   refreshRule()
   document.addEventListener('visibilitychange', refreshRule)
+  document.addEventListener('paste', pasteProof)
 })
-onUnmounted(() => document.removeEventListener('visibilitychange', refreshRule))
+onUnmounted(() => {
+  document.removeEventListener('visibilitychange', refreshRule)
+  document.removeEventListener('paste', pasteProof)
+})
 </script>
 
 <template>
@@ -250,7 +278,8 @@ onUnmounted(() => document.removeEventListener('visibilitychange', refreshRule))
           <label
             v-if="images.length < MAX_FILES"
             class="flex min-h-[52px] cursor-pointer items-center justify-center gap-2 rounded-tile border border-dashed border-line-2 bg-surface-2 text-sm font-medium text-primary transition-colors hover:bg-primary-soft focus-within:ring-2 focus-within:ring-primary"
-            :class="{ 'cursor-wait opacity-60': uploading || submitting || submitted }"
+            :class="{ 'cursor-wait opacity-60': uploading || submitting || submitted, 'ring-2 ring-primary !bg-primary-soft': dragging }"
+            @dragover.prevent="dragging = true" @dragleave="dragging = false" @drop.prevent.stop="dropProof"
           >
             <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" class="h-5 w-5">
               <rect x="3" y="3" width="18" height="18" rx="4" />
@@ -266,7 +295,7 @@ onUnmounted(() => document.removeEventListener('visibilitychange', refreshRule))
           </label>
           <p id="proof-help" class="mt-2 text-xs leading-5 text-ink-2" aria-live="polite">
             <span v-if="proofMissing" class="text-primary">请至少上传 1 张。</span>
-            JPG / PNG，<span class="whitespace-nowrap">单张不超过 10 MB</span>
+            支持拖入图片或粘贴截图（Ctrl + V）。JPG / PNG，<span class="whitespace-nowrap">单张不超过 10 MB</span>
           </p>
           <p v-if="uploadError" class="message-error mt-2" role="alert">{{ uploadError }}</p>
 

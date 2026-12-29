@@ -3,6 +3,7 @@ import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AdminPaymentResetToggle from './AdminPaymentResetToggle.vue'
 import AdminPaymentResetModal from './AdminPaymentResetModal.vue'
+import api from '@/utils/api'
 import { useAuthStore } from '@/stores/auth'
 import { useAdminUsersStore } from '@/stores/adminUsers'
 import { useSiteStore } from '@/stores/site'
@@ -21,6 +22,30 @@ const siteStore = useSiteStore()
 const actionSheetUser = ref(null)
 const canResetPayment = ref(false)
 const paymentResetUser = ref(null)
+const withdrawalRestriction = ref(null)
+
+async function saveWithdrawalRestriction() {
+  const form = withdrawalRestriction.value
+  if (!form || form.saving) return
+  if (form.banned && !form.reason.trim()) {
+    form.error = '请填写用户可见的禁止提现原因'
+    return
+  }
+  form.saving = true
+  form.error = ''
+  try {
+    const { data } = await api.patch(`/admin/users/${form.user.id}/withdrawal-restriction`, {
+      banned: form.banned, reason: form.banned ? form.reason.trim() : null,
+    })
+    withdrawalRestriction.value = null
+    flash('success', data.message)
+    await load(store.pagination.page)
+  } catch (err) {
+    form.error = err.message || '更新提现限制失败'
+  } finally {
+    form.saving = false
+  }
+}
 const paymentToggleVersion = ref(0)
 
 function refreshPaymentToggle() {
@@ -48,6 +73,9 @@ function runAction(action) {
   else if (action === 'status') toggleStatus(user)
   else if (action === 'publish') togglePublish(user)
   else if (action === 'accept') toggleAccept(user)
+  else if (action === 'withdrawal' && !isSelf(user) && user.role !== 'ADMIN') {
+    withdrawalRestriction.value = { user, banned: !user.withdrawal_ban_reason, reason: '', error: '', saving: false }
+  }
   else if (action === 'reset-password') openResetPassword(user)
   else if (action === 'reset-payment' && canResetPayment.value && user.role !== 'ADMIN') paymentResetUser.value = user
 }
@@ -834,6 +862,9 @@ onMounted(async () => {
               :title="isSelf(actionSheetUser) ? '不能给自己设置' : ''"
               @click="runAction('accept')"
             >{{ (actionSheetUser.can_accept ?? true) ? '禁接单' : '解除禁接单' }}</button>
+            <button v-if="actionSheetUser.role !== 'ADMIN' && !isSelf(actionSheetUser)" type="button"
+              class="btn-ghost min-h-[44px] !px-3" :class="actionSheetUser.withdrawal_ban_reason ? 'text-primary' : 'text-danger'"
+              @click="runAction('withdrawal')">{{ actionSheetUser.withdrawal_ban_reason ? '解除禁止提现' : '禁止提现' }}</button>
             <button
               v-if="actionSheetUser.role !== 'ADMIN'"
               type="button"
@@ -848,6 +879,26 @@ onMounted(async () => {
             >{{ actionSheetUser.payment_password_state === 'unset' ? '未设支付密码' : '重置支付密码' }}</button>
           </div>
         </div>
+      </div>
+    </teleport>
+
+    <teleport to="body">
+      <div v-if="withdrawalRestriction" class="modal-scrim modal-scrim--sheet" @click.self="!withdrawalRestriction.saving && (withdrawalRestriction = null)">
+        <form class="modal-card modal-sheet !max-w-[420px]" role="dialog" aria-modal="true" aria-labelledby="ban-title"
+          @submit.prevent="saveWithdrawalRestriction" @keydown.esc="!withdrawalRestriction.saving && (withdrawalRestriction = null)">
+          <h3 id="ban-title" class="text-lg font-semibold text-ink-1">{{ withdrawalRestriction.banned ? '禁止提现' : '解除禁止提现' }}</h3>
+          <p class="mt-2 break-words text-sm text-ink-2">{{ withdrawalRestriction.user.username }} · ID {{ withdrawalRestriction.user.id }}</p>
+          <label v-if="withdrawalRestriction.banned" class="mt-4 block text-sm text-ink-1">禁止提现原因（用户可见）
+            <textarea v-model="withdrawalRestriction.reason" maxlength="200" rows="3" class="input mt-2 !h-auto" placeholder="填写原因，最多 200 字" required :disabled="withdrawalRestriction.saving"></textarea>
+          </label>
+          <p v-else class="mt-4 break-words text-sm text-ink-1">原限制原因：{{ withdrawalRestriction.user.withdrawal_ban_reason }}</p>
+          <p class="mt-2 text-xs leading-5 text-ink-2">只影响新提现申请。已提交的申请和其他提现规则保持不变。</p>
+          <p v-if="withdrawalRestriction.error" role="alert" class="message-error mt-2">{{ withdrawalRestriction.error }}</p>
+          <div class="mt-4 flex justify-end gap-3">
+            <button type="button" class="btn-secondary" :disabled="withdrawalRestriction.saving" @click="withdrawalRestriction = null">取消</button>
+            <button type="submit" class="btn-primary" :disabled="withdrawalRestriction.saving">{{ withdrawalRestriction.saving ? '保存中…' : withdrawalRestriction.banned ? '确认禁止提现' : '确认解除' }}</button>
+          </div>
+        </form>
       </div>
     </teleport>
 

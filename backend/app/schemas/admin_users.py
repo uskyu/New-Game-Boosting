@@ -39,6 +39,7 @@ class AdminUserResponse(BaseModel):
     can_publish: bool = True
     publish_banned: bool = False
     can_accept: bool = True
+    withdrawal_ban_reason: str | None = None
     created_at: datetime
     booster_quota: int
     wallet: AdminUserBalanceSummary

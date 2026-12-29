@@ -34,6 +34,7 @@ const afterSalesStore = useAfterSalesStore()
 const withdrawalSettings = useWithdrawalSettingsStore()
 
 const showWithdrawalModal = ref(false)
+const withdrawalBanNotice = ref('')
 const withdrawModalTrigger = ref(null)
 const withdrawAmountInput = ref(null)
 let previousBodyOverflow = ''
@@ -401,7 +402,8 @@ async function refreshPayment() {
   if (showWithdrawalModal.value && !canWithdraw(status) && !submittingWithdrawal.value) {
     showWithdrawalModal.value = false
     await nextTick()
-    paymentModal.value = { continueWithdrawal: true }
+    if (status?.withdrawal_ban_reason) withdrawalBanNotice.value = status.withdrawal_ban_reason
+    else paymentModal.value = { continueWithdrawal: true }
   }
 }
 
@@ -460,6 +462,10 @@ async function startPayment() {
 async function openWithdrawal() {
   if (paymentLoading.value || withdrawalModalBusy.value) return
   await refreshPayment()
+  if (paymentStatus.value?.withdrawal_ban_reason) {
+    withdrawalBanNotice.value = paymentStatus.value.withdrawal_ban_reason
+    return
+  }
   if (!canWithdraw(paymentStatus.value)) {
     paymentModal.value = { continueWithdrawal: true }
     return
@@ -924,6 +930,16 @@ onUnmounted(() => {
         >{{ paymentAction }}</button>
       </div>
     </section>
+    <teleport to="body">
+      <div v-if="withdrawalBanNotice" class="modal-scrim modal-scrim--sheet" @click.self="withdrawalBanNotice = ''">
+        <div class="modal-card modal-sheet !max-w-[400px]" role="alertdialog" aria-modal="true" aria-labelledby="withdraw-ban-title" @keydown.esc="withdrawalBanNotice = ''">
+          <h3 id="withdraw-ban-title" class="text-lg font-semibold text-ink-1">当前账户已被限制提现</h3>
+          <p class="mt-3 whitespace-pre-wrap break-words text-sm text-ink-1">限制原因：{{ withdrawalBanNotice }}</p>
+          <p class="mt-2 text-sm text-ink-2">如有疑问，请联系平台客服。</p>
+          <button type="button" class="btn-primary mt-5 min-h-11 w-full" @click="withdrawalBanNotice = ''">我知道了</button>
+        </div>
+      </div>
+    </teleport>
     <PaymentPasswordModal
       v-if="paymentModal" :status="paymentStatus" :initial-error="paymentModal.initialError"
       :continue-withdrawal="paymentModal.continueWithdrawal"

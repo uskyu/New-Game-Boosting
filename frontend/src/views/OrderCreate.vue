@@ -307,11 +307,13 @@ const escrowHint = computed(() => {
 // 接单方式：公开（默认）/ 指定（只有一名指定打手可见可接）。
 // 指定人状态独立于 formData，避免被模板/租户字段影响；max_claims 在指定模式下锁定为 1。
 const claimMode = ref('public')
+const prioritySeconds = ref(0)
 const designatedUser = ref(null)
 
 function setClaimMode(mode) {
   claimMode.value = mode === 'designated' ? 'designated' : 'public'
   if (claimMode.value === 'designated') {
+    prioritySeconds.value = 0
     formData.value.max_claims = 1
   }
 }
@@ -569,6 +571,11 @@ async function publishOrder() {
         return
       }
 
+      const seconds = claimMode.value === 'public' ? Number(prioritySeconds.value) : 0
+      if (!Number.isInteger(seconds) || seconds < 0 || seconds > 86400) {
+        showFieldValidation('优先接单时长请输入 0 到 86400 之间的整数', 'priority-seconds')
+        return
+      }
       let serviceFeeRate = null
       // null/undefined 视同留空（走全局费率），只有显式填了值才校验
       if (individualServiceFeeEnabled.value && formData.value.service_fee_enabled && formData.value.service_fee_rate != null && formData.value.service_fee_rate !== '') {
@@ -596,6 +603,7 @@ async function publishOrder() {
         notes: formData.value.notes.trim() || null,
         boss_contact: bossContact || null,
         max_claims: maxClaims,
+        priority_seconds: seconds,
         // 指定模式带指定人 id；公开模式显式传 null，避免旧值残留
         designated_booster_id: claimMode.value === 'designated'
           ? (designatedUser.value?.id ?? null)
@@ -845,7 +853,14 @@ onBeforeUnmount(() => {
               指定接单
             </button>
           </div>
-          <p class="mt-1 text-xs leading-5 text-ink-3">公开接单：大厅所有打手可见可接；指定接单：只有你指定的打手能看到并接单。</p>
+          <div v-if="claimMode === 'public'" class="mt-3 border-t border-line-1 pt-3">
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <label for="priority-seconds" class="text-sm font-medium text-ink-1">优先接单时长（秒）</label>
+              <input id="priority-seconds" v-model="prioritySeconds" type="number" inputmode="numeric" min="0" max="86400" step="1" placeholder="0" class="input !w-28" />
+              <router-link :to="{ name: 'priority-boosters' }" target="_blank" rel="noopener" class="inline-flex min-h-11 items-center text-sm text-primary">管理优先接单名单</router-link>
+            </div>
+            <p class="mt-1 text-xs leading-5 text-ink-2">0 表示不启用。优先期内仅名单内打手可见、免等待；到期后剩余名额投放大厅，按保证金档位开始倒计时。</p>
+          </div>
           <template v-if="claimMode === 'designated'">
             <p class="mt-2 text-xs font-semibold leading-5 text-primary">指定单仅 1 人接单，其他打手看不到也接不了</p>
             <div class="mt-3">

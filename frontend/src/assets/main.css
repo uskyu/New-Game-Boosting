@@ -265,9 +265,26 @@
   }
 
   @media (max-width: 767px) {
+    .message-center-toolbar-row {
+      width: 100%;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      gap: 2px;
+    }
+
+    .message-center-toolbar .message-center-tabs {
+      margin-right: auto;
+      padding: 2px;
+      gap: 0;
+    }
+
     .message-center-toolbar .message-center-tab,
     .message-center-toolbar .message-center-action {
       min-height: 44px;
+      min-width: 44px;
+      padding-inline: 6px;
+      justify-content: center;
+      gap: 3px;
     }
   }
 

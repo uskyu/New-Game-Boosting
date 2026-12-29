@@ -40,7 +40,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.payment_gateway import PaymentGateway
 from app.models.recharge import RechargeOrder, RechargeStatus
-from app.services.payment_gateway_service import resolve_query_url, resolve_submit_url
+from app.services.payment_gateway_service import (
+    MAZFU_BASE, MAZFU_QUERY, SUBMIT_SCRIPT, resolve_query_url, resolve_submit_url,
+)
 from app.services.wallet_service import get_wallet_service
 
 logger = logging.getLogger(__name__)
@@ -242,19 +244,22 @@ async def query_gateway_order(
     upstream = _truncate_payload(payload)
 
     # code 非 1 也可能是鉴权、限流、维护错误。只有明确的无单答复可视为未建单。
-    if _as_int(payload.get("code")) != 1:
-        reason = str(payload.get("msg") or "").strip().rstrip("！!。.")
-        if _as_int(payload.get("code")) in (0, -1) and not payload.get("trade_no") and "status" not in payload and reason in {
-            "没有找到订单", "订单不存在", "未找到该订单", "未找到订单", "订单号不存在", "该订单不存在", "没有找到该订单",
-        }:
-            return QueryResult(QueryOutcome.NOT_FOUND, "上游没有找到订单", upstream)
-        return QueryResult(QueryOutcome.ERROR, "支付平台未能确认订单状态")
-
     if (
         payload.get("out_trade_no") is not None and str(payload["out_trade_no"]) != trade_no
         or payload.get("pid") is not None and str(payload["pid"]) != merchant_id
     ):
         return QueryResult(QueryOutcome.ERROR, "支付平台返回的订单或商户不一致")
+    code = _as_int(payload.get("code"))
+    if code != 1:
+        reason = str(payload.get("msg") or "").strip().rstrip("！!。.")
+        missing = code in (0, -1) and reason in {
+            "没有找到订单", "订单不存在", "未找到该订单", "未找到订单", "订单号不存在", "该订单不存在", "没有找到该订单",
+        }
+        if query_url == MAZFU_QUERY and code == 0 and reason == "没有找到订单信息":
+            missing = True
+        if missing and not payload.get("trade_no") and "status" not in payload:
+            return QueryResult(QueryOutcome.NOT_FOUND, "上游没有找到订单", upstream)
+        return QueryResult(QueryOutcome.ERROR, "支付平台未能确认订单状态")
     status = _as_int(payload.get("status"))
     if status == 0:
         # 未支付：用户可能只是还没扫码/还没输密码。订单保持 PENDING，
@@ -358,18 +363,29 @@ async def sync_recharge_order(
     return await apply_query_result(db, order, result)
 
 
+def _routing_digest(submit: str, query: str | None, merchant: str) -> str:
+    return hashlib.sha256(json.dumps([submit, query, merchant]).encode()).hexdigest()
+
+
 def gateway_fingerprint(gateway: PaymentGateway) -> str:
-    """同一网关记录被改填其他商户或地址时，不得拿新配置续付旧单。"""
-    routing = [resolve_submit_url(gateway), resolve_query_url(gateway), gateway.merchant_id]
-    return hashlib.sha256(json.dumps(routing).encode()).hexdigest()
+    return _routing_digest(resolve_submit_url(gateway), resolve_query_url(gateway), gateway.merchant_id)
+
+
+def accepted_fingerprints(gateway: PaymentGateway) -> set[str]:
+    """093 历史单可能保存了码支付目录指纹；仍须同时核对提交地址和商户。"""
+    submit, query = resolve_submit_url(gateway), resolve_query_url(gateway)
+    valid = {_routing_digest(submit, query, gateway.merchant_id)}
+    if submit == f"{MAZFU_BASE}/{SUBMIT_SCRIPT}" and query == MAZFU_QUERY:
+        valid.add(_routing_digest(submit, MAZFU_BASE, gateway.merchant_id))
+    return valid
 
 
 async def query_attempts(order: RechargeOrder, gateway: PaymentGateway) -> dict[str, QueryResult]:
     """只进行 HTTP 查询，不在等待过程中持有支付单行锁。每单最多六个尝试。"""
-    fingerprint = gateway_fingerprint(gateway)
+    valid = accepted_fingerprints(gateway)
 
     async def lookup(attempt):
-        if attempt.gateway_fingerprint != fingerprint:
+        if attempt.gateway_fingerprint not in valid:
             return QueryResult(QueryOutcome.ERROR, "原支付通道配置已变更，请联系管理员核对")
         try:
             result = await asyncio.wait_for(

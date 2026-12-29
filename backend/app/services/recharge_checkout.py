@@ -146,7 +146,8 @@ async def checkout_action(
     ):
         return _finished(order)
     gateway = order.gateway
-    if not gateway or not order.attempts or queries.gateway_fingerprint(gateway) != order.attempts[0].gateway_fingerprint:
+    valid = queries.accepted_fingerprints(gateway) if gateway else set()
+    if not order.attempts or any(a.gateway_fingerprint not in valid for a in order.attempts):
         return _reply(order, "原支付通道配置已变更，请联系管理员核对", "PAY-007")
     outcome = await queries.apply_attempt_results(db, order, results, interactive=True)
     if order.status != RechargeStatus.PENDING:

@@ -46,6 +46,7 @@ class NotificationUnreadCount(BaseModel):
     """Unread notification count."""
 
     count: int = Field(description="未读通知数")
+    important_count: int = Field(default=0, description="其中新售后未读数")
 
 
 # =============================================================================

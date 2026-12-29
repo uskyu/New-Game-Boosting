@@ -158,6 +158,18 @@ async def _recharge_sync_loop() -> None:
             logger.exception("Recharge sync scan failed")
 
 
+async def _priority_release_loop() -> None:
+    from app.api.notification_utils import release_due_orders
+
+    while True:
+        try:
+            await release_due_orders()
+        except Exception:
+            logger.exception("Priority release scan failed")
+            await asyncio.sleep(10)
+        await asyncio.sleep(1)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """
@@ -216,9 +228,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         "Database backup scheduler started (poll=%ss)", DB_BACKUP_POLL_SECONDS
     )
 
+    priority_task = asyncio.create_task(_priority_release_loop())
     yield
 
     # Shutdown
+    priority_task.cancel()
+    await asyncio.gather(priority_task, return_exceptions=True)
     logger.info("Shutting down Game Boosting Platform API...")
     if _payout_scan_task is not None:
         _payout_scan_task.cancel()

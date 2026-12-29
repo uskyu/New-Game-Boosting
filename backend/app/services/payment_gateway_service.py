@@ -37,6 +37,8 @@ __all__ = [
 
 SUBMIT_SCRIPT = "submit.php"
 QUERY_SCRIPT = "api.php"
+MAZFU_BASE = "https://www.mazfu.com/xpay/epay"
+MAZFU_QUERY = f"{MAZFU_BASE}/{QUERY_SCRIPT}"
 
 
 class GatewayAddressError(ValueError):
@@ -113,7 +115,11 @@ def resolve_query_url(gateway: PaymentGateway) -> str | None:
     其余网关不臆造路径，视为不支持主动查询。
     """
     if (gateway.query_url or "").strip():
-        return normalize_query_url(gateway.query_url or "")
+        query = normalize_query_url(gateway.query_url or "")
+        # 仅修正已核实的码支付目录误填，不推测其他商户的自定义接口。
+        if query == MAZFU_BASE and resolve_submit_url(gateway) == f"{MAZFU_BASE}/{SUBMIT_SCRIPT}":
+            return MAZFU_QUERY
+        return query
     if not gateway.append_submit_php:
         return None
     parsed = urlparse((gateway.submit_url or "").strip())

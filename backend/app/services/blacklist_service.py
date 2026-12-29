@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import escape_like
 from app.models.publisher_blacklist import PublisherBlacklist
+from app.models.publisher_priority import PublisherPriority
 from app.models.user import User, UserRole
 from app.schemas.blacklist import PublisherBlacklistItem, PublisherBlacklistLookupResponse
 from app.services.publish_permission_service import can_publish_effective
@@ -205,6 +206,10 @@ async def add_blacklist(
             detail=LIMIT_EXCEEDED_DETAIL,
         )
 
+    # 拉黑时取消优先资格，之后解除拉黑不会无意中重新开放优先订单。
+    await db.execute(delete(PublisherPriority).where(
+        PublisherPriority.publisher_id == publisher.id, PublisherPriority.booster_id == target.id,
+    ))
     entry = PublisherBlacklist(
         publisher_id=publisher.id,
         blocked_user_id=target.id,

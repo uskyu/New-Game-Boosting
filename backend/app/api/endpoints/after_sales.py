@@ -188,11 +188,13 @@ async def list_my_after_sale_records(
     ] = "requester",
     status_filter: Annotated[
         str | None,
-        Query(alias="status", description="按售后状态筛选：PENDING/APPROVED/REJECTED/CLOSED"),
+        Query(alias="status", description="售后状态或 PROCESSED（全部已处理）"),
     ] = None,
+    page: Annotated[int | None, Query(ge=1, le=100000)] = None,
+    page_size: Annotated[int, Query(ge=1, le=50)] = 20,
 ) -> list[AfterSaleItem]:
     items = await list_my_after_sales(
-        db, current_user.id, role=role, status=status_filter
+        db, current_user.id, role=role, status=status_filter, page=page, page_size=page_size
     )
     return await _sign_item_images(
         db, [AfterSaleItem.model_validate(item) for item in items]

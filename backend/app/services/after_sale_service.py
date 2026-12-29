@@ -591,22 +591,25 @@ async def list_my_after_sales(
     user_id: int,
     role: str | None = None,
     status: str | None = None,
+    page: int | None = None,
+    page_size: int = 20,
 ) -> list[dict[str, Any]]:
-    """我的售后：role=requester（老板视角，默认）/ booster（打手视角）。"""
+    """旧客户端不传 page 时仍返回全部；新列表分页后再签图。"""
     query, _requester, _booster = _after_sale_query()
     if role == _ROLE_BOOSTER:
         query = query.where(OrderAfterSale.booster_id == user_id)
     else:
         query = query.where(OrderAfterSale.requester_id == user_id)
-    if status:
+    if status and status.strip().upper() == "PROCESSED":
+        query = query.where(OrderAfterSale.status != AfterSaleStatus.PENDING)
+    elif status:
         try:
             status_value = AfterSaleStatus(status.strip().upper())
         except ValueError:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="售后状态参数无效",
-            )
+            raise HTTPException(status_code=400, detail="售后状态参数无效")
         query = query.where(OrderAfterSale.status == status_value)
+    if page is not None:
+        query = query.offset((page - 1) * page_size).limit(page_size)
     result = await db.execute(
         query.order_by(OrderAfterSale.created_at.desc(), OrderAfterSale.id.desc())
     )

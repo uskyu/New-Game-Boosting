@@ -1,6 +1,7 @@
 """Notification and user preference endpoints."""
 
 import logging
+from typing import Literal
 
 from fastapi import APIRouter, Query, status
 
@@ -39,6 +40,7 @@ async def list_notifications(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
     unread_only: bool = Query(default=False),
+    channel: Literal["all", "normal", "important"] = "all",
 ) -> NotificationListResponse:
     """获取当前用户的通知列表。"""
     await _touch_active_user(current_user.id)
@@ -48,6 +50,7 @@ async def list_notifications(
         page=page,
         page_size=page_size,
         unread_only=unread_only,
+        channel=channel,
     )
     return NotificationListResponse(
         items=[NotificationResponse.model_validate(n) for n in items],
@@ -64,8 +67,8 @@ async def get_unread_count(
     """获取未读通知数量（用于导航栏徽章）。"""
     await _touch_active_user(current_user.id)
     svc = get_notification_service(db)
-    count = await svc.get_unread_count(current_user.id)
-    return NotificationUnreadCount(count=count)
+    count, important = await svc.unread_summary(current_user.id)
+    return NotificationUnreadCount(count=count, important_count=important)
 
 
 @router.post("/{notification_id}/read", response_model=NotificationResponse)
@@ -92,10 +95,11 @@ async def mark_notification_read(
 async def mark_all_read(
     db: DatabaseSession,
     current_user: CurrentUser,
+    channel: Literal["all", "normal", "important"] = "all",
 ) -> dict:
     """标记所有通知已读。"""
     svc = get_notification_service(db)
-    count = await svc.mark_all_read(current_user.id)
+    count = await svc.mark_all_read(current_user.id, channel=channel)
     await db.commit()
     return {"message": f"已标记 {count} 条通知为已读", "count": count}
 

@@ -70,6 +70,12 @@ const routes = [
     meta: { title: '我的订单', requiresAuth: true },
   },
   {
+    path: '/my-after-sales',
+    name: 'my-after-sales',
+    component: () => import('@/views/MyAfterSalesView.vue'),
+    meta: { title: '我的售后', requiresAuth: true },
+  },
+  {
     path: '/my-order-analytics',
     name: 'my-order-analytics',
     component: () => import('@/views/MyOrderAnalyticsView.vue'),
@@ -81,6 +87,12 @@ const routes = [
     name: 'blacklist',
     component: () => import('@/views/BlacklistView.vue'),
     meta: { title: '黑名单', requiresAuth: true },
+  },
+  {
+    path: '/priority-boosters',
+    name: 'priority-boosters',
+    component: () => import('@/views/PriorityBoostersView.vue'),
+    meta: { title: '优先接单名单', requiresAuth: true, requiresPublishPermission: true },
   },
   {
     // 游戏专区（次级页面，原首页内容权重收敛）

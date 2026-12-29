@@ -39,6 +39,7 @@ from app.models.publish_permission_request import (
     PublishPermissionStatus,
 )
 from app.models.publisher_blacklist import PublisherBlacklist
+from app.models.publisher_priority import PublisherPriority
 from app.models.push_subscription import PushSubscription
 from app.models.order import Order, OrderStatus, PaymentStatus
 from app.models.order_after_sale import AfterSaleStatus, OrderAfterSale
@@ -101,6 +102,7 @@ __all__ = [
     "PaymentSetting",
     "PaymentStatus",
     "PlatformIncome",
+    "PublisherPriority",
     "RechargeAttempt",
     "RechargeOrder",
     "RechargeStatus",

@@ -46,7 +46,7 @@ from app.schemas.booster_service import BoosterServiceOrderCreate
 from app.schemas.booster_tag import BoosterTagBrief
 from app.schemas.order import DesignatedBoosterBrief, OrderCreate, OrderUpdate
 from app.services.ai_service import LLMService
-from app.services import platform_income_service
+from app.services import platform_income_service, priority_service
 from app.services.blacklist_service import ACCEPT_BLOCKED_DETAIL, is_user_blacklisted
 from app.services.publish_permission_service import (
     can_publish_effective,
@@ -302,6 +302,7 @@ def build_hall_visibility_scope(user: User):
         & (Order.is_archived.is_(False))
         & (or_(Order.deadline.is_(None), Order.deadline > now))
         & (Order.claimed_count < Order.max_claims)
+        & priority_service.hall_scope(user, now)
         # 指定派单只对指定人可抢：未指定（NULL）保持原大厅语义。
         & (
             Order.designated_booster_id.is_(None)
@@ -348,6 +349,7 @@ def build_public_hall_scope(user: User):
         & (Order.is_archived.is_(False))
         & (or_(Order.deadline.is_(None), Order.deadline > now))
         & (Order.claimed_count < Order.max_claims)
+        & priority_service.hall_scope(user, now)
         # 指定派单只对指定人可抢：未指定（NULL）保持原大厅语义。
         & (
             Order.designated_booster_id.is_(None)
@@ -620,6 +622,9 @@ class OrderService:
         # 条路径没有经过 schema，这里补一道，避免撞 CHECK 约束直接 500。
         max_claims = 1 if inferred_designation else order_data.max_claims
 
+        await priority_service.validate_window(
+            self._db, user.id, order_data.priority_seconds, designated_booster_id, order_data.deadline,
+        )
         # 非管理员发单需托管 price × max_claims；先校验余额再落单，
         # 不足直接 400（不产生订单残留）。
         escrow_required: Decimal | None = None
@@ -686,6 +691,13 @@ class OrderService:
 
         self._db.add(order)
         await self._db.flush()
+
+        if order_data.priority_seconds:
+            # 使用同一条订单的数据库创建时间，避免两套时钟造成优先时长偏差。
+            await self._db.refresh(order, ["created_at"])
+            order.priority_until = order.created_at + timedelta(seconds=order_data.priority_seconds)
+            order.priority_release_pending = True
+            await self._db.flush()
 
         # 托管冻结（非管理员发布人）；hold_escrow 内部带行锁二次校验
         if escrow_required is not None:
@@ -894,6 +906,11 @@ class OrderService:
                     or order.designated_booster_id == user.id
                 )
             )
+            if (hall_visible and user.id not in (order.user_id, order.booster_id) and not my_claim_exists
+                    and priority_service.is_exclusive(order, datetime.now(timezone.utc))):
+                if not user.can_accept or await is_user_blacklisted(self._db, order.user_id, user.id):
+                    raise HTTPException(403, "无权访问此订单")
+                await priority_service.ensure_available(self._db, order, user.id)
             can_view = (
                 order.user_id == user.id
                 or (order.booster_id is not None and order.booster_id == user.id)
@@ -1814,6 +1831,7 @@ class OrderService:
                     Order.deadline,
                     Order.is_archived,
                     Order.designated_booster_id,
+                    Order.priority_until,
                     Order.created_at,
                     # 最低保证金要求随预检一次取回：不额外往返即可快速失败。
                     Order.min_deposit_required,
@@ -1852,6 +1870,7 @@ class OrderService:
                 status_code=self._accept_rejection_status(blocked[0]),
                 detail=blocked[0],
             )
+        await priority_service.ensure_available(self._db, preflight, booster.id)
         # 重复报名也是纯读判定，唯一约束 uq_order_claim_booster 仍是最终兜底。
         existing = await self._db.execute(
             select(OrderClaim.id).where(
@@ -1884,10 +1903,7 @@ class OrderService:
             booster.id, deposit_on=deposit_on
         )
         if wait_seconds > 0:
-            published_at = preflight.created_at
-            if published_at.tzinfo is None:
-                published_at = published_at.replace(tzinfo=timezone.utc)
-            opens_at = published_at + timedelta(seconds=wait_seconds)
+            opens_at = priority_service.opens_at(preflight, wait_seconds, now)
             if now < opens_at:
                 remaining = int(math.ceil((opens_at - now).total_seconds()))
                 raise HTTPException(
@@ -1930,6 +1946,15 @@ class OrderService:
             booster.id,
             for_update=True,
         )
+        if order.priority_until is not None:
+            await priority_service.ensure_available(self._db, order, booster.id, lock=True)
+            # 排队等锁期间独占期可能已结束，此时必须按刚公开的档位重新判定。
+            now = datetime.now(timezone.utc)
+            opens_at = priority_service.opens_at(order, wait_seconds, now)
+            if now < opens_at:
+                raise HTTPException(400, f"该订单还需等待 {math.ceil((opens_at - now).total_seconds())} 秒才开放接单")
+            if captcha_issued_at is not None and captcha_issued_at < opens_at.timestamp():
+                raise HTTPException(400, "验证码签发过早，请重新获取验证码")
         blocked = self._accept_blocked_reason(
             is_archived=order.is_archived,
             claim_status=order.claim_status,

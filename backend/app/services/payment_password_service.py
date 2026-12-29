@@ -118,6 +118,8 @@ async def _verify(user: User, password: str | None) -> None:
 
 async def verify_withdrawal(db: AsyncSession, current_user: User, payment_password: str) -> None:
     user = await _account(db, current_user)
+    if user.withdrawal_ban_reason is not None:
+        _reject("withdrawal_banned", f"已禁止提现：{user.withdrawal_ban_reason}", 403)
     _require_enabled(await _rules(db))
     await _verify(user, payment_password)
 
@@ -163,6 +165,7 @@ async def _change_context(db: AsyncSession, user: User, sid: str) -> tuple[Payme
     binding = await wechat.get_binding_by_user(db, user.id)
     status = PaymentPasswordStatus(
         state=user.payment_password_state,
+        withdrawal_ban_reason=user.withdrawal_ban_reason,
         enabled=rule.payment_password_enabled,
         wechat_change_enabled=rule.wechat_payment_change_enabled,
         wechat_available=site.wechat_auth_enabled and settings.wechat_configured,

@@ -25,6 +25,7 @@ import { formatDateTime, formatPrice } from '@/utils/display'
 const props = defineProps({
   modelValue: { type: Boolean, default: false },
   orderId: { type: [Number, String], default: null },
+  afterSaleId: { type: [Number, String], default: null },
   // 'boss' 老板侧（撤回售后）| 'booster' 打手侧（同意退款 + 联系平台协助）
   viewerRole: { type: String, default: 'boss' },
 })
@@ -79,14 +80,18 @@ function openLightbox(index) {
   lightbox.value = { visible: true, index }
 }
 
+let loadSeq = 0
 async function load() {
   if (props.orderId == null) return
+  const seq = ++loadSeq
+  items.value = []
   loading.value = true
   error.value = ''
   const result = await store.fetchOrderAfterSales(props.orderId)
+  if (seq !== loadSeq || !props.modelValue) return
   loading.value = false
   if (result.success) {
-    items.value = result.data || []
+    items.value = (result.data || []).filter(item => props.afterSaleId == null || item.id === Number(props.afterSaleId))
   } else {
     items.value = []
     error.value = result.error || '加载售后信息失败'
@@ -183,8 +188,11 @@ function close() {
 <template>
   <teleport to="body">
     <div v-if="modelValue" class="modal-scrim" @click.self="close">
-      <div class="modal-card" role="dialog" aria-modal="true" aria-label="售后处理中">
-        <h3 class="text-lg font-semibold text-ink-1">售后处理中</h3>
+      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="sale-heading" @keydown.esc="close">
+        <div class="flex items-center justify-between gap-2">
+          <h3 id="sale-heading" class="text-lg font-semibold text-ink-1">{{ pending ? '售后处理中' : '售后详情' }}</h3>
+          <button type="button" class="btn-ghost min-h-11 min-w-11 text-xl" aria-label="关闭售后详情" @click="close">×</button>
+        </div>
 
         <div v-if="loading" class="mt-4 space-y-3" aria-busy="true">
           <div class="skeleton h-5 w-2/5 !rounded-tile"></div>
@@ -192,7 +200,8 @@ function close() {
         </div>
 
         <template v-else-if="display">
-          <p class="mt-3 text-sm text-ink-2">
+          <p v-if="!pending" class="mt-3 text-sm text-ink-2">订单 #{{ display.order_id }} 的售后已处理。</p>
+          <p v-else class="mt-3 text-sm text-ink-2">
             <template v-if="isBoosterView">
               老板发起了售后，平台核实处理期间该单暂不能提现；同意后将按你实际到账金额扣划给老板，平台已收取的服务费由平台承担，结案后提现限制解除。
             </template>

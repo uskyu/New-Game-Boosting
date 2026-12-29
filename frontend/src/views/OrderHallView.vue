@@ -583,6 +583,15 @@ async function recordHallFullRefreshSuccess() {
 // 页面重新可见（手机解锁/切回应用）：先校准倒计时基准并重启轮询，
 // 再把 focus/visibilitychange 触发的网络刷新用短 debounce 合并成一次，
 // 不让用户对着刚解冻的陈旧页面干等，也不为同一次恢复跑两遍全量列表。
+watch(now, (current, previous) => {
+  if (!visibleOrders.value.some(item => {
+    const end = Date.parse(item.priority_until)
+    return end > previous && end <= current
+  })) return
+  hallDigestBaseline = null
+  silentRefresh().catch(() => {})
+})
+
 function handleHallVisibility() {
   if (hallUnmounted || document.visibilityState !== 'visible') return
   now.value = serverNow()
@@ -940,6 +949,7 @@ onUnmounted(() => {
           <p class="shrink-0 text-2xl font-semibold tabular-nums leading-7 text-price">{{ getPriceLabel(order) }}</p>
           <!-- 徽标组可换行：已抢空 / 拉黑限制 / 指定单 与价格并列时不互相挤 -->
           <div class="flex min-w-0 flex-wrap items-center justify-end gap-1.5">
+            <span v-if="order.priority_until && Date.parse(order.priority_until) > now" class="tag !bg-primary-soft !text-primary">【优先特权】</span>
             <span v-if="getDesignationBadgeLabel(order)" class="tag !bg-primary-soft !text-primary">{{ getDesignationBadgeLabel(order) }}</span>
             <span v-if="isFullOrder(order)" class="badge-cancelled shrink-0">已抢空</span>
             <!-- 看得见但接不了：拉黑与「保证金未达标」都走 accept_blocked，

@@ -122,6 +122,9 @@ class ChatService:
                 target_user=target_user,
                 participant_ids=order_participants,
             )
+            if counterpart_user_id is not None and counterpart_user_id not in order_participants:
+                from app.services.priority_service import ensure_available
+                await ensure_available(self._db, order, counterpart_user_id)
             if counterpart_user_id is None:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,

@@ -6,11 +6,20 @@ Also manages user preference records.
 
 from datetime import datetime, timezone
 
-from sqlalchemy import func, select, update
+from sqlalchemy import case, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.notification import Notification, NotificationType, UserPreference
+
+
+def _channel(channel: str):
+    important = Notification.type == NotificationType.AFTERSALES_CREATED
+    if channel == "important":
+        return important
+    if channel == "normal":
+        return ~important
+    return True
 
 
 class NotificationService:
@@ -57,9 +66,10 @@ class NotificationService:
         page: int = 1,
         page_size: int = 20,
         unread_only: bool = False,
+        channel: str = "all",
     ) -> tuple[list[Notification], int, int]:
         """Return (items, total, unread_count) for the user."""
-        base = select(Notification).where(Notification.user_id == user_id)
+        base = select(Notification).where(Notification.user_id == user_id, _channel(channel))
         if unread_only:
             base = base.where(Notification.is_read.is_(False))
 
@@ -69,9 +79,10 @@ class NotificationService:
         )
         total = total_result.scalar_one()
 
-        # unread count (always full, not filtered)
+        # 当前分组的未读总数，与分页、仅看未读无关。
         unread_result = await self.db.execute(
             select(func.count()).where(
+                _channel(channel),
                 Notification.user_id == user_id,
                 Notification.is_read.is_(False),
             )
@@ -80,7 +91,7 @@ class NotificationService:
 
         # paginated items
         query = (
-            base.order_by(Notification.created_at.desc())
+            base.order_by(Notification.created_at.desc(), Notification.id.desc())
             .offset((page - 1) * page_size)
             .limit(page_size)
         )
@@ -88,6 +99,13 @@ class NotificationService:
         items = list(result.scalars().all())
 
         return items, total, unread_count
+
+    async def unread_summary(self, user_id: int) -> tuple[int, int]:
+        row = (await self.db.execute(select(
+            func.count(Notification.id),
+            func.count(case((_channel("important"), 1))),
+        ).where(Notification.user_id == user_id, Notification.is_read.is_(False)))).one()
+        return int(row[0]), int(row[1])
 
     async def get_unread_count(self, user_id: int) -> int:
         """Quick unread count for badge display."""
@@ -114,11 +132,12 @@ class NotificationService:
             await self.db.flush()
         return notification
 
-    async def mark_all_read(self, user_id: int) -> int:
+    async def mark_all_read(self, user_id: int, channel: str = "all") -> int:
         """Mark all unread notifications as read. Returns count updated."""
         now = datetime.utcnow()
         result = await self.db.execute(
             update(Notification)
+            .where(_channel(channel))
             .where(
                 Notification.user_id == user_id,
                 Notification.is_read.is_(False),

@@ -85,6 +85,7 @@ async def search(
         order_filters = [
             Order.status == OrderStatus.PENDING,
             Order.designated_booster_id.is_(None),
+            or_(Order.priority_until.is_(None), Order.priority_until <= func.utc_timestamp()),
         ]
         order_stmt = select(Order)
         order_count_stmt = select(func.count(Order.id))

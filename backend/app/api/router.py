@@ -53,6 +53,7 @@ from app.api.endpoints.admin_order_analytics import (
     publisher_router as publisher_order_analytics_router,
 )
 from app.api.endpoints.designation import router as designation_router
+from app.api.endpoints.priority_boosters import router as priority_boosters_router
 from app.api.endpoints.admin_storage import router as admin_storage_router
 from app.api.endpoints.admin_backup import router as admin_backup_router
 # 登录用户的图片重新签发：预签名 URL 过期（403）后由前端 SignedImage 调用
@@ -86,6 +87,7 @@ api_router.include_router(users_router)
 api_router.include_router(publish_permission_router)
 # 发单人黑名单（登录用户，ADMIN 或 can_publish=True 可用）
 api_router.include_router(blacklist_router)
+api_router.include_router(priority_boosters_router)
 api_router.include_router(admin_router)
 api_router.include_router(admin_after_sales_router)
 api_router.include_router(admin_order_dispute_router)

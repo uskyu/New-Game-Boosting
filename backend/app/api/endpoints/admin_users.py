@@ -4,7 +4,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
@@ -83,6 +83,7 @@ def _user_response(user: User, wallet: Wallet | None) -> AdminUserResponse:
         can_publish=user.can_publish,
         publish_banned=user.publish_banned,
         can_accept=user.can_accept,
+        withdrawal_ban_reason=user.withdrawal_ban_reason,
         created_at=user.created_at,
         booster_quota=user.booster_quota,
         wallet=_summary(wallet),
@@ -408,6 +409,38 @@ async def set_admin_user_restrictions(
     await db.flush()
     wallet = (await db.execute(select(Wallet).where(Wallet.user_id == user_id))).scalar_one_or_none()
     return AdminUserDetailResponse(**_user_response(user, wallet).model_dump(), phone=user.phone, bio=user.bio)
+
+
+class WithdrawalRestriction(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    banned: bool = Field(strict=True)
+    reason: str | None = Field(default=None, min_length=1, max_length=200)
+
+
+@router.patch("/{user_id}/withdrawal-restriction", response_model=AdminUserMessageResponse)
+async def set_withdrawal_restriction(
+    user_id: int,
+    payload: WithdrawalRestriction,
+    current_admin: Annotated[User, Depends(get_current_admin)],
+    db: DatabaseSession,
+) -> AdminUserMessageResponse:
+    from app.services.feature_audit import record_change
+
+    if payload.banned and not payload.reason:
+        raise HTTPException(422, "请填写禁止提现原因")
+    # 与 verify_withdrawal 锁住同一用户行；不动已提交申请和已有冻结资金。
+    user = await payment_password_service.lock_user(db, user_id)
+    if current_admin.id == user.id or user.role == UserRole.ADMIN:
+        raise HTTPException(403, "不能调整管理员的提现权限")
+    previous = user.withdrawal_ban_reason
+    reason = payload.reason if payload.banned else None
+    if previous != reason:
+        user.withdrawal_ban_reason = reason
+        record_change(db, admin_id=current_admin.id, key="withdrawal_banned", target_user_id=user.id,
+                      before=previous is not None, after=payload.banned, reason=reason or "解除禁止提现")
+        await db.flush()
+    return AdminUserMessageResponse(message="已禁止提现" if payload.banned else "已解除提现限制")
 
 
 @router.post("/{user_id}/adjust-balance", response_model=AdminUserBalanceResponse)
