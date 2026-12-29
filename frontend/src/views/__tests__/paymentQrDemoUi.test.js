@@ -34,12 +34,15 @@ describe('dev-only 支付二维码 Demo 页面契约', () => {
     // 仅取路由声明，不执行模块守卫、懒加载或启动应用。
     const table = router.slice(router.indexOf('const devRoutes'), router.indexOf('const router = createRouter'))
     expect(table).toContain('const devRoutes = import.meta.env.DEV')
+    expect(table).toContain("import.meta.env.VITE_PAYMENT_DEMO === '1'")
+    expect(table).toContain("['127.0.0.1', 'localhost', '[::1]'].includes(window.location.hostname)")
     expect(table).toContain("component: () => import('@/views/PaymentQrDemoView.vue')")
-    const routesFor = new Function('dev', `${table.replace('import.meta.env.DEV', 'dev')}\nreturn routes`)
-    for (const dev of [true, false]) {
-      const instance = createRouter({ history: createMemoryHistory(), routes: routesFor(dev) })
-      expect(instance.hasRoute('dev-payment-qr')).toBe(dev)
-      expect(instance.resolve('/__dev/payment-qr').name).toBe(dev ? 'dev-payment-qr' : 'not-found')
+    const routesFor = new Function('dev', 'env', 'host', `${table.replace("import.meta.env.DEV", 'dev').replace("import.meta.env.VITE_PAYMENT_DEMO", 'env').replace("typeof window !== 'undefined'", 'true').replace("window.location.hostname", 'host')}\nreturn routes`)
+    for (const [dev, env, host] of [[true, '1', '127.0.0.1'], [true, '', '127.0.0.1'], [true, '1', 'example.com'], [false, '1', '127.0.0.1']]) {
+      const instance = createRouter({ history: createMemoryHistory(), routes: routesFor(dev, env, host) })
+      const enabled = dev && env === '1' && ['127.0.0.1', 'localhost', '[::1]'].includes(host)
+      expect(instance.hasRoute('dev-payment-qr')).toBe(enabled)
+      expect(instance.resolve('/__dev/payment-qr').name).toBe(enabled ? 'dev-payment-qr' : 'not-found')
     }
     expect(read('../../App.vue') + read('../../components/AppNavIcon.vue')).not.toMatch(/dev-payment-qr|__dev\/payment-qr|PaymentQrDemo/)
   })

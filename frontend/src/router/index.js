@@ -8,12 +8,15 @@ import { useSiteStore } from '@/stores/site'
 import { isChunkLoadError } from '@/utils/appVersion'
 
 const devRoutes = import.meta.env.DEV
+  && import.meta.env.VITE_PAYMENT_DEMO === '1'
+  && typeof window !== 'undefined'
+  && ['127.0.0.1', 'localhost', '[::1]'].includes(window.location.hostname)
   ? [
       {
         path: '/__dev/payment-qr',
         name: 'dev-payment-qr',
         component: () => import('@/views/PaymentQrDemoView.vue'),
-        meta: { title: '支付二维码 Demo' },
+        meta: { title: '站内收银台演示', skipAuthBootstrap: true },
       },
     ]
   : []
