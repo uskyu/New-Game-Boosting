@@ -7,6 +7,17 @@ import { useAuthStore } from '@/stores/auth'
 import { useSiteStore } from '@/stores/site'
 import { isChunkLoadError } from '@/utils/appVersion'
 
+const devRoutes = import.meta.env.DEV
+  ? [
+      {
+        path: '/__dev/payment-qr',
+        name: 'dev-payment-qr',
+        component: () => import('@/views/PaymentQrDemoView.vue'),
+        meta: { title: '支付二维码 Demo' },
+      },
+    ]
+  : []
+
 const routes = [
   {
     // IA v2：/ = 订单大厅（产品心脏，路由名保持 home）
@@ -196,6 +207,7 @@ const routes = [
     meta: { title: '派单处理', requiresAuth: true, adminOnly: true },
     props: true,
   },
+  ...devRoutes,
   {
     path: '/:pathMatch(.*)*',
     name: 'not-found',
