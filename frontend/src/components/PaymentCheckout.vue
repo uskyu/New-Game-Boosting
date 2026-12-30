@@ -9,6 +9,7 @@ const props = defineProps({
   copyResult: { type: Object, default: null },
 })
 const emit = defineEmits(['close', 'check', 'copy'])
+const channel = computed(() => props.checkout.payment_method === 'wxpay' ? '微信' : '支付宝')
 const timing = computed(() => rechargeWindow(props.checkout, props.now))
 const dialog = ref(null)
 const closeButton = ref(null)
@@ -49,7 +50,7 @@ function keepFocus(event) {
             <svg aria-hidden="true" viewBox="0 0 24 24" class="h-6 w-6 text-primary" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
               <path d="M3 8V4a1 1 0 0 1 1-1h4m8 0h4a1 1 0 0 1 1 1v4m0 8v4a1 1 0 0 1-1 1h-4m-8 0H4a1 1 0 0 1-1-1v-4M3 12h18" />
             </svg>
-            支付宝充值
+            {{ channel }}扫码支付
           </h3>
           <button ref="closeButton" type="button" class="btn-ghost -mr-2 min-h-11 min-w-11 !px-2 text-xl" aria-label="关闭收银台" @click="emit('close')">×</button>
         </header>
@@ -59,10 +60,10 @@ function keepFocus(event) {
           <p v-if="timing.expired" class="message-warning my-4">本次支付入口已过期，请勿再扫码。已付款仍可核对到账。</p>
           <p v-else-if="brokenImage" class="message-warning my-4">二维码加载失败，请关闭后从充值记录重新打开。</p>
           <p v-else-if="checkout.warning" class="message-warning my-4">暂时隐藏付款码，等待支付平台确认订单状态。</p>
-          <img v-else-if="!checkout.suspended" :src="checkout.image" alt="本笔充值的支付宝付款二维码" draggable="false"
+          <img v-else-if="!checkout.suspended" :src="checkout.image" :alt="`本笔充值的${channel}付款二维码`" draggable="false"
             class="mx-auto my-3 aspect-square w-full max-w-[240px] rounded-xl border border-line-1 bg-white" @error="brokenImage = true" />
-          <p v-if="!timing.expired && !brokenImage && !checkout.warning && !checkout.suspended" class="text-sm font-medium text-ink-1">使用支付宝扫一扫，核对金额和收款方</p>
-          <p v-if="!timing.expired && !brokenImage && !checkout.warning && !checkout.suspended" class="mt-1 text-xs text-ink-2">同一手机可截图，在支付宝扫一扫中选择相册识别。</p>
+          <p v-if="!timing.expired && !brokenImage && !checkout.warning && !checkout.suspended" class="text-sm font-medium text-ink-1">使用{{ channel }}扫一扫，核对金额和收款方</p>
+          <p v-if="!timing.expired && !brokenImage && !checkout.warning && !checkout.suspended" class="mt-1 text-xs text-ink-2">同一手机可尝试截图，在{{ channel }}扫一扫中选择相册识别。</p>
           <p role="status" class="mt-3 text-sm" :class="checkout.warning ? 'text-warning' : 'text-primary'">
             {{ checkout.checking ? '正在核对支付结果…' : timing.expired ? '请核对是否到账' : checkout.note || '等待支付 · 到账后自动关闭' }}
           </p>

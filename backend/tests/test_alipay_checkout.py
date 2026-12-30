@@ -11,7 +11,7 @@ from sqlalchemy import func, select, update
 
 from app.models.recharge import RechargeAttempt, RechargeOrder
 from app.models.wallet import WalletTransaction
-from app.services import alipay_qr, epay_service, recharge_checkout, recharge_query_service as queries
+from app.services import payment_qr, epay_service, recharge_checkout, recharge_query_service as queries
 from tests.conftest import auth_header
 from tests.test_payment_gateways import _create, _payload
 from tests.test_recharge import EPAY_ID, EPAY_KEY, NOTIFY_PATH, _notify_params
@@ -19,6 +19,7 @@ from tests.test_recharge import EPAY_ID, EPAY_KEY, NOTIFY_PATH, _notify_params
 BASE = "/wallet/recharge"
 ADDRESS = "https://www.mazfu.com/xpay/epay"
 URI = "https://qr.alipay.com/local-unit-test"
+WX_URI = "weixin://wxpay/bizpayurl/up?pr=UnitTest&groupid=00"
 
 
 @pytest.fixture
@@ -28,31 +29,33 @@ async def merchant(client, admin_user, monkeypatch):
     fields = dict(merchant_id=EPAY_ID, secret_key=EPAY_KEY, append_submit_php=True, submit_url=ADDRESS,
                   query_url=ADDRESS, alipay_mode="QR")
     gw = await _create(client, admin_user, **fields)
-    state = dict(count=0, gateway=gw, fields=fields, response={}, lookup={}, seen={})
+    state = dict(count=0, gateway=gw, fields=fields, response={}, lookup={}, seen={}, methods={})
 
     async def post(url, form):
         assert url == ADDRESS + "/mapi.php"
         assert epay_service.generate_sign(form, EPAY_KEY) == form["sign"]
         assert form["notify_url"].endswith("/api/v1/wallet/recharge/notify")
-        assert form["type"] == "alipay" and form["device"] == "pc"
+        assert form["type"] in {"alipay", "wxpay"} and form["device"] == "pc"
+        state["methods"][form["out_trade_no"]] = form["type"]
         state["count"] += 1
         state["seen"][form["out_trade_no"]] = form["money"]
-        return {"code": 1, "qrcode": URI, "urlscheme": "alipays://test", "trade_no": "mockup",
+        uri = WX_URI if form["type"] == "wxpay" else URI
+        return {"code": 1, "qrcode": uri, "urlscheme": "alipays://test", "trade_no": "mockup",
                 "money": form["money"], **state["response"]}
 
     async def lookup(url, params):
         assert url == ADDRESS + "/api.php"
         no = params["out_trade_no"]
         return {"code": 1, "out_trade_no": no, "pid": EPAY_ID, "trade_no": "mockup", "status": 0,
-                "type": "alipay", "money": state["seen"].get(no, "10.00"), **state["lookup"]}, ""
+                "type": state["methods"].get(no, "alipay"), "money": state["seen"].get(no, "10.00"), **state["lookup"]}, ""
 
-    monkeypatch.setattr(alipay_qr, "_post", post)
+    monkeypatch.setattr(payment_qr, "_post", post)
     monkeypatch.setattr(queries, "_fetch_upstream", lookup)
     return state
 
 
 async def buy(client, user, method="alipay", amount=10):
-    return await client.post(BASE, headers={**auth_header(user), "Origin": "https://test"},
+    return await client.post(BASE, params={"wxpay_qr": 1}, headers={**auth_header(user), "Origin": "https://test"},
                              json={"payment_method": method, "amount": amount})
 
 
@@ -129,7 +132,7 @@ async def test_timeout_never_blindly_reissues(client, merchant, registered_user,
     async def timeout(*args):
         merchant["count"] += 1
         raise httpx.ReadTimeout("example")
-    monkeypatch.setattr(alipay_qr, "_post", timeout)
+    monkeypatch.setattr(payment_qr, "_post", timeout)
     monkeypatch.setattr(recharge_checkout, "RETRY_INTERVAL", timedelta(0))
     reply = (await buy(client, registered_user)).json()
     assert reply["code"] == "PAY-009" and not reply["params"]
@@ -173,14 +176,14 @@ async def test_qr_callback_must_sign_status_and_provider(client, merchant, regis
 
 
 async def test_early_callback_while_qr_is_being_issued(client, merchant, registered_user, db_session, monkeypatch):
-    original = alipay_qr._post
+    original = payment_qr._post
 
     async def callback_first(url, form):
         payload = _notify_params(form["out_trade_no"], "10", epay_trade_no="paid-first")
         assert (await client.post(NOTIFY_PATH, data=payload)).text == "success"
         return await original(url, form)
 
-    monkeypatch.setattr(alipay_qr, "_post", callback_first)
+    monkeypatch.setattr(payment_qr, "_post", callback_first)
     r = (await buy(client, registered_user)).json()
     assert r["status"] == "SUCCESS" and not r["qr_image"]
     a = await db_session.scalar(select(RechargeAttempt).where(RechargeAttempt.trade_no == r["trade_no"]))

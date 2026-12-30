@@ -175,7 +175,9 @@ def test_notify_accepts_whitelist_uppercase_signature():
     }
     raw = "&".join(f"{k}={params[k]}" for k in sorted(recharge_service._LSPAY_SIGN_FIELDS))
     params["sign"] = _md5(f"{raw}k")
-    assert recharge_service._notify_signature_ok(params, _gateway()) is True
+    assert recharge_service._notify_signature_ok(params, _gateway(), include_purchase=True) is True
+    # 送单签名不能单独证明支付状态，入账验签只接受覆盖实际支付结果的签名。
+    assert recharge_service._notify_signature_ok(params, _gateway()) is False
 
 
 def test_notify_rejects_wrong_key_and_missing_sign():

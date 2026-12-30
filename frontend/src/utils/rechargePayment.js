@@ -15,8 +15,9 @@ const problems = {
   'PAY-007': '该支付通道已停用，暂时不能继续支付。',
   'PAY-008': '正在检查或操作过于频繁，请稍后再检查。',
   'PAY-009': '取码失败，请先核对原单，不要重复付款。',
-  'PAY-010': '未获得可用的支付宝二维码，请联系管理员核对。',
+  'PAY-010': '未获得所选渠道的官方付款码，请联系管理员核对。',
   'PAY-011': '支付平台返回的订单信息不一致，请联系管理员核对。',
+  'PAY-013': '此页面版本不支持微信扫码，请刷新后再试。',
 }
 
 // 只限制本地入口，不用前端时钟把待支付订单改判为失败或关闭。
@@ -95,13 +96,14 @@ export function createRechargeFlow({ store, userId, onCreated, refresh, onPaid }
   }
 
   function openQr(data, order) {
-    if (data.status !== 'PENDING' || !data.can_pay || !parseDate(data.expires_at)
+    if (!['wxpay', 'alipay'].includes(order.payment_method)
+      || data.status !== 'PENDING' || !data.can_pay || !parseDate(data.expires_at)
       || typeof data.qr_image !== 'string' || !/^data:image\/png;base64,iVBORw0KGgo[A-Za-z0-9+/]+=*$/.test(data.qr_image)) {
       return warn(order.trade_no, 'PAY-010')
     }
     // 只存在本页内存；不进入钱包 store、浏览器缓存或页面地址。
     qr.value = {
-      trade_no: order.trade_no, status: 'PENDING', amount: order.amount,
+      trade_no: order.trade_no, status: 'PENDING', amount: order.amount, payment_method: order.payment_method,
       expires_at: data.expires_at, image: data.qr_image, checking: false,
       warning: false, note: '', suspended: false,
     }
@@ -128,7 +130,7 @@ export function createRechargeFlow({ store, userId, onCreated, refresh, onPaid }
       return
     }
     const code = data?.code || result?.code
-    if (code === 'PAY-007' || code === 'PAY-011' || code === 'PAY-006') {
+    if (code === 'PAY-007' || code === 'PAY-011' || code === 'PAY-006' || data?.checkout_blocked) {
       closeQr()
       return warn(current.trade_no, code, data?.message)
     }
@@ -176,7 +178,9 @@ export function createRechargeFlow({ store, userId, onCreated, refresh, onPaid }
     const order = item.status === 'PENDING' && confirmed.value?.trade_no === item.trade_no
       ? { ...item, ...confirmed.value } : item
     const timing = rechargeWindow(order, now)
-    const feedback = notice.value?.tradeNo === order.trade_no ? notice.value : null
+    const persisted = order.status === 'PENDING' && order.checkout_warning
+      ? { code: 'PAY-011', text: order.checkout_warning, canPay: false } : null
+    const feedback = notice.value?.tradeNo === order.trade_no ? notice.value : persisted
     const kind = action.value?.tradeNo === order.trade_no ? action.value?.kind : null
     // 查单不确定或服务端不允许续付时，先保留检查入口，不能继续用旧列表的支付资格。
     const canPay = timing.canPay && feedback?.canPay !== false

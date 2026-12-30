@@ -14,7 +14,7 @@ from app.models.payment_gateway import PaymentGateway
 from app.models.payment_setting import PaymentSetting
 from app.models.recharge import RechargeAttempt, RechargeOrder, RechargeStatus
 from app.schemas.recharge import RechargeActionResponse, RechargeEvent
-from app.services import alipay_qr, epay_service, payment_gateway_service, recharge_query_service as queries
+from app.services import payment_qr, epay_service, payment_gateway_service, recharge_query_service as queries
 
 MAX_ATTEMPTS = 6
 RETRY_INTERVAL = timedelta(seconds=5)
@@ -50,7 +50,9 @@ def qr_checkout(order: RechargeOrder, gateway: PaymentGateway) -> bool:
     # 模式随首笔尝试固定，后台切换仅影响新充值单，不改变旧单的路由指纹。
     if order.attempts:
         return order.attempts[0].qr_state is not None
-    return order.payment_method == "alipay" and gateway.alipay_mode == "QR"
+    return (order.payment_method == "alipay" and gateway.alipay_mode == "QR") or (
+        order.payment_method == "wxpay" and gateway.wxpay_mode == "QR"
+    )
 
 
 def _validate_callback(request: Request, notify_url: str) -> None:
@@ -70,6 +72,7 @@ def issue_attempt(
         fingerprint = queries.gateway_fingerprint(gateway)
         qr = qr_checkout(order, gateway)
         if qr:
+            require_qr_client(request, order.payment_method)
             payment_gateway_service.resolve_mapi_url(gateway)
             _validate_callback(request, notify_url)
             pay_url, params = None, None
@@ -91,13 +94,24 @@ def issue_attempt(
     return pay_url, params
 
 
+def blocked_attempt(order: RechargeOrder) -> RechargeAttempt | None:
+    # 多次送单中只要还有未核清的异常，就不能重新展示后续付款码。
+    return next((a for a in reversed(order.attempts) if a.last_error == "PAY-011" or a.qr_mismatch), None)
+
+
+def require_qr_client(request: Request, method: str) -> None:
+    # 老前端将所有二维码标成支付宝，不向它发微信码，也不代它改走外部跳转。
+    if method == "wxpay" and request.query_params.get("wxpay_qr") != "1":
+        raise HTTPException(409, detail={"code": "PAY-013", "message": "此页面版本不支持微信扫码，请刷新后再试。"})
+
+
 def can_resume(order: RechargeOrder, setting: PaymentSetting | None) -> bool:
     gateway = order.gateway
     return bool(
         setting and setting.enabled and order.status == RechargeStatus.PENDING
         and order.expires_at and order.expires_at > now_utc() and order.attempts
         and (len(order.attempts) < MAX_ATTEMPTS or order.attempts[-1].qr_state == "READY")
-        and order.attempts[-1].last_error != "PAY-011"
+        and blocked_attempt(order) is None
         and not any(a.needs_review for a in order.attempts)
         and gateway and gateway.enabled and gateway.is_configured and order.payment_method in gateway.enabled_method_types
     )
@@ -152,9 +166,19 @@ def _finished(order: RechargeOrder) -> RechargeActionResponse:
 
 QR_ERRORS = {
     "PAY-009": "支付平台未能返回付款码，请先检查支付状态，勿重复付款。",
-    "PAY-010": "该通道暂未提供可用的支付宝直达码，请联系管理员核对。",
+    "PAY-010": "该通道暂未提供对应支付方式的官方付款码，请联系管理员核对。",
     "PAY-011": "支付平台返回的订单信息不一致，请联系管理员核对。",
 }
+
+
+def mismatch_message(order: RechargeOrder, attempt: RechargeAttempt) -> str:
+    if attempt.qr_mismatch == "money":
+        price = attempt.qr_quoted_amount
+        if price is not None and price != order.amount:
+            return (f"充值金额 ¥{order.amount:.2f}，支付平台返回 ¥{price:.2f}。"
+                    "金额不一致，已暂停付款。请联系管理员核对，勿重复支付。")
+        return "支付平台返回的金额无法核实，已暂停付款，请联系管理员核对。"
+    return QR_ERRORS["PAY-011"]
 
 
 async def issue_qr(db: AsyncSession, order: RechargeOrder, request: Request) -> RechargeActionResponse:
@@ -166,7 +190,9 @@ async def issue_qr(db: AsyncSession, order: RechargeOrder, request: Request) -> 
     attempt.submitted_at = now_utc()
     # 先持久化唯一送单号，确保先到的真实回调可找到订单，网络期间不持有锁。
     await db.commit()
-    result = await alipay_qr.request_code(gateway, number, order.amount, build_notify_urls(request)[0])
+    result = await payment_qr.request_code(
+        gateway, number, order.amount, build_notify_urls(request)[0], method=order.payment_method,
+    )
     order = await _owned_order(db, owner, trade_no, lock=True)
     current = order.attempts[-1]
     if order.status != RechargeStatus.PENDING:
@@ -174,6 +200,7 @@ async def issue_qr(db: AsyncSession, order: RechargeOrder, request: Request) -> 
             if result.provider_no and current.provider_no != result.provider_no:
                 current.needs_review = True
                 current.last_error, current.error_at = "PAY-011", now_utc()
+                current.qr_mismatch = "trade_no"
             current.qr_state = "PAID"
         return _finished(order)
     if current.trade_no != number or current.qr_state != "ISSUING":
@@ -182,7 +209,9 @@ async def issue_qr(db: AsyncSession, order: RechargeOrder, request: Request) -> 
     if result.error:
         current.qr_state = "FAILED"
         current.last_error, current.error_at = result.error, now_utc()
-        return _reply(order, QR_ERRORS[result.error], result.error, can_pay=result.error == "PAY-009")
+        current.qr_mismatch, current.qr_quoted_amount = result.mismatch, result.quoted_amount
+        message = mismatch_message(order, current) if result.error == "PAY-011" else QR_ERRORS[result.error]
+        return _reply(order, message, result.error, can_pay=result.error == "PAY-009")
     current.qr_ciphertext = result.ciphertext
     current.qr_state = "READY"
     await db.commit()
@@ -195,12 +224,13 @@ async def _show_qr(db: AsyncSession, order: RechargeOrder) -> RechargeActionResp
     ciphertext = await db.scalar(select(RechargeAttempt.qr_ciphertext).where(
         RechargeAttempt.order_id == order.id, RechargeAttempt.sequence == attempt.sequence,
     ))
-    image = await asyncio.to_thread(alipay_qr.render_image, ciphertext)
+    image = await asyncio.to_thread(payment_qr.render_image, ciphertext, order.payment_method)
     if not image:
         return _reply(order, "付款码不可用，请联系管理员核对原单", "PAY-010")
     if order.expires_at <= now_utc():
         return _reply(order, "支付入口已过期，请勿继续付款", "PAY-006")
-    return _reply(order, "请使用支付宝扫码", can_pay=True, qr_image=image, attempt_id=attempt.attempt_id)
+    label = "微信" if order.payment_method == "wxpay" else "支付宝"
+    return _reply(order, f"请使用{label}扫码", can_pay=True, qr_image=image, attempt_id=attempt.attempt_id)
 
 
 async def checkout_action(
@@ -222,9 +252,14 @@ async def checkout_action(
     latest = order.attempts[-1]
     if verify_only and (latest.trade_no != verify_only or latest.qr_state != "READY"):
         return _reply(order, "原单状态已变化，请重新核对", "PAY-005")
+    if resume and latest.qr_state:
+        require_qr_client(request, order.payment_method)
     if resume and not gateway.enabled:
         return _reply(order, "原支付通道已停用，请勿继续付款", "PAY-007")
-    if resume and latest.qr_state != "READY" and now_utc() - latest.attempted_at < RETRY_INTERVAL:
+    if (
+        resume and latest.qr_state != "READY" and not blocked_attempt(order)
+        and now_utc() - latest.attempted_at < RETRY_INTERVAL
+    ):
         return _reply(order, "刚刚发起了支付，请稍候再试", "PAY-008", can_pay=True)
     if resume:
         setting = await db.get(PaymentSetting, 1)
@@ -254,21 +289,23 @@ async def checkout_action(
         if (attempt.qr_state and attempt.provider_no and result
                 and result.outcome in (queries.QueryOutcome.PAID, queries.QueryOutcome.UNPAID)
                 and str((result.upstream or {}).get("trade_no")) != attempt.provider_no):
-            results[attempt.trade_no] = queries.QueryResult(queries.QueryOutcome.ERROR, "付款流水不一致")
+            results[attempt.trade_no] = queries.QueryResult(queries.QueryOutcome.ERROR, "付款流水不一致", mismatch="trade_no")
     outcome = await queries.apply_attempt_results(db, order, results, interactive=True)
     if order.status != RechargeStatus.PENDING:
         return _finished(order)
+    latest = order.attempts[-1]
+    blocked = blocked_attempt(order)
+    if blocked:
+        code = "PAY-011" if blocked.last_error == "PAY-011" else "PAY-005"
+        return _reply(order, mismatch_message(order, blocked), code, checkout_blocked=True)
     if set(results) != {attempt.trade_no for attempt in order.attempts}:
         return _reply(order, "已在其他页面发起支付，请先核对状态", "PAY-008", can_pay=True)
     if outcome.outcome not in (queries.QueryOutcome.UNPAID, queries.QueryOutcome.NOT_FOUND):
         return _reply(order, "暂时无法确认支付状态，请勿重复付款，稍后核对或联系客服", "PAY-005")
     if order.expires_at <= now_utc():
         return _reply(order, "暂未确认到账，支付入口已过期；如已扣款请联系管理员", "PAY-006")
-    latest = order.attempts[-1]
     if latest.qr_state == "ISSUING" and now_utc() - latest.attempted_at < timedelta(seconds=30):
         return _reply(order, "正在获取二维码，请稍后重新打开原单", "PAY-008", can_pay=True)
-    if latest.last_error == "PAY-011":
-        return _reply(order, QR_ERRORS["PAY-011"], "PAY-011")
     if latest.qr_state == "READY" and results[latest.trade_no].outcome != queries.QueryOutcome.UNPAID:
         return _reply(order, "暂时无法核实付款码，请稍后检查状态", "PAY-005")
     if len(order.attempts) >= MAX_ATTEMPTS and latest.qr_state != "READY":

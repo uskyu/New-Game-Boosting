@@ -1,6 +1,21 @@
 import { describe, expect, it } from 'vitest'
-import { cleanTemplatePayload, resetOrderForm } from '../orderTemplates'
+import { cleanTemplatePayload, rebuildPrioritySeconds, resetOrderForm } from '../orderTemplates'
 import { DEFAULT_PAYOUT_DELAY_DAYS, formatPayoutDelay, formatSettlementDelay, formatShortDate, getAcceptWaitMeta, parsePayoutDelay, payoutDelayInfo } from '../display'
+
+describe('重建订单优先时长', () => {
+  const source = { created_at: '2025-01-01T23:59:55Z', priority_until: '2025-01-02T00:00:05Z' }
+  it('已经过期的 10 秒优先单，跨天仍按完整 10 秒重建', () => {
+    expect(rebuildPrioritySeconds(source)).toBe(10)
+    expect(rebuildPrioritySeconds({ ...source, priority_until: '2025-01-02T07:59:55+08:00' })).toBe(0)
+    expect(rebuildPrioritySeconds({ ...source, priority_until: '2025-01-02T23:59:55Z' })).toBe(86400)
+  })
+  it.each([{ priority_until: null }, { created_at: undefined }, { priority_until: 'bad' },
+    { priority_until: '2024-12-31' }, { priority_until: '2025-01-03T00:00:00Z' },
+    { designated_booster_id: 12 }, { designated_booster: { id: 12 } },
+  ])('旧单、指定单或无效时长恢复为 0：%o', patch => {
+    expect(rebuildPrioritySeconds({ ...source, ...patch })).toBe(0)
+  })
+})
 
 describe('order template contract', () => {
   it('trims strings, omits blanks, preserves zero, and excludes unknown fields', () => {

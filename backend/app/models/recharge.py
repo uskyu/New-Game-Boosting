@@ -50,6 +50,7 @@ class RechargeOrder(Base):
     __table_args__ = (
         Index("ix_recharge_user_created", "user_id", "created_at"),
         Index("ix_recharge_status_created", "status", "created_at"),
+        Index("ix_recharge_epay_trade", "epay_trade_no"),
     )
 
     id: Mapped[int] = mapped_column(
@@ -188,6 +189,7 @@ class RechargeAttempt(Base):
     """一次收银台请求，不是第二张充值单；不保存签名和表单。"""
 
     __tablename__ = "recharge_attempts"
+    __table_args__ = (Index("ix_attempt_provider_no", "provider_no"),)
 
     order_id: Mapped[int] = mapped_column(
         ForeignKey("recharge_orders.id", ondelete="CASCADE"), primary_key=True, autoincrement=False
@@ -198,6 +200,8 @@ class RechargeAttempt(Base):
     attempt_id: Mapped[str] = mapped_column(String(32))
     # NULL 是外部表单；二维码尝试从取码前即落库，重开和查单不重发 mapi。
     qr_state: Mapped[str | None] = mapped_column(String(12))
+    qr_mismatch: Mapped[str | None] = mapped_column(String(24))
+    qr_quoted_amount: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
     qr_ciphertext: Mapped[str | None] = mapped_column(Text, deferred=True)
     # 只在确认收款时占用；旧记录为 NULL，不改变历史资金。
     receipt_key: Mapped[str | None] = mapped_column(String(64), unique=True)

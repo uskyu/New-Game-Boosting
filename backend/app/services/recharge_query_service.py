@@ -40,6 +40,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.payment_gateway import PaymentGateway
 from app.models.recharge import RechargeOrder, RechargeStatus
+from app.services.epay_service import exact_money
 from app.services.payment_gateway_service import (
     MAZFU_BASE, MAZFU_QUERY, SUBMIT_SCRIPT, resolve_query_url, resolve_submit_url,
 )
@@ -97,6 +98,7 @@ class QueryResult:
     outcome: QueryOutcome
     message: str
     upstream: dict | None = None
+    mismatch: str | None = None
 
 
 def _parse_money(value) -> Decimal | None:
@@ -248,7 +250,8 @@ async def query_gateway_order(
         payload.get("out_trade_no") is not None and str(payload["out_trade_no"]) != trade_no
         or payload.get("pid") is not None and str(payload["pid"]) != merchant_id
     ):
-        return QueryResult(QueryOutcome.ERROR, "支付平台返回的订单或商户不一致")
+        mismatch = "out_trade_no" if str(payload.get("out_trade_no", trade_no)) != trade_no else "pid"
+        return QueryResult(QueryOutcome.ERROR, "支付平台返回的订单或商户不一致", mismatch=mismatch)
     code = _as_int(payload.get("code"))
     if code != 1:
         reason = str(payload.get("msg") or "").strip().rstrip("！!。.")
@@ -278,7 +281,7 @@ async def query_gateway_order(
 
     if expected_amount is not None:
         expected = _parse_money(expected_amount) or Decimal("0.00")
-        paid = _parse_money(payload.get("money"))
+        paid = exact_money(payload.get("money"))
         if paid is None:
             return QueryResult(
                 QueryOutcome.AMOUNT_MISMATCH,
@@ -395,19 +398,22 @@ async def query_attempts(order: RechargeOrder, gateway: PaymentGateway) -> dict[
             return QueryResult(QueryOutcome.ERROR, "支付平台查单暂不可用")
         if result.outcome in (QueryOutcome.PAID, QueryOutcome.UNPAID):
             data = result.upstream or {}
-            if (
-                data.get("out_trade_no") != attempt.trade_no
-                or str(data.get("pid")) != gateway.merchant_id
-                or data.get("type", order.payment_method) != order.payment_method
+            for key, expected in (
+                ("out_trade_no", attempt.trade_no), ("pid", gateway.merchant_id), ("type", order.payment_method),
             ):
-                return QueryResult(QueryOutcome.ERROR, "支付平台未能确认原订单信息")
-            if attempt.qr_state and (
-                data.get("type") != "alipay" or not data.get("trade_no")
-                or (attempt.provider_no and str(data["trade_no"]) != attempt.provider_no)
-                or _parse_money(data.get("money")) != order.amount
-            ):
-                return QueryResult(QueryOutcome.ERROR, "二维码订单信息未通过核对")
-            if result.outcome == QueryOutcome.UNPAID and _parse_money(data.get("money")) not in (Decimal(0), order.amount):
+                if key == "type" and not attempt.qr_state and key not in data:
+                    continue
+                if str(data.get(key)) != expected:
+                    return QueryResult(QueryOutcome.ERROR, "支付平台未能确认原订单信息", mismatch=key)
+            if attempt.qr_state:
+                if (
+                    not data.get("trade_no") or len(str(data["trade_no"])) > 64
+                    or (attempt.provider_no and str(data["trade_no"]) != attempt.provider_no)
+                ):
+                    return QueryResult(QueryOutcome.ERROR, "二维码付款流水不一致", mismatch="trade_no")
+                if exact_money(data.get("money")) != order.amount:
+                    return QueryResult(QueryOutcome.AMOUNT_MISMATCH, "二维码金额不一致", data, mismatch="money")
+            if result.outcome == QueryOutcome.UNPAID and exact_money(data.get("money")) not in (Decimal(0), order.amount):
                 return QueryResult(QueryOutcome.AMOUNT_MISMATCH, "支付金额不符，请联系管理员")
         return result
 
@@ -429,6 +435,12 @@ async def apply_attempt_results(
         result = results.get(attempt.trade_no)
         if result is None:
             continue
+        if attempt.qr_state and not attempt.paid_at and not attempt.needs_review:
+            reason = "money" if result.outcome == QueryOutcome.AMOUNT_MISMATCH else result.mismatch
+            if reason and not attempt.qr_mismatch:
+                attempt.qr_mismatch = reason
+                if reason == "money":
+                    attempt.qr_quoted_amount = exact_money((result.upstream or {}).get("money"))
         # 定时对账仅在结论变化时记录，避免周期性重写所有待支付记录。
         if interactive or attempt.query_result != result.outcome.value:
             attempt.query_result = result.outcome.value

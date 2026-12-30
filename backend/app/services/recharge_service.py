@@ -17,7 +17,7 @@ import hmac
 import json
 import logging
 from datetime import datetime, timedelta, timezone
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal
 from urllib.parse import urlparse
 
 from fastapi import HTTPException, status
@@ -150,7 +150,10 @@ async def create_recharge_order(
             detail="支付方式不存在",
         )
 
-    amount = Decimal(str(amount)).quantize(_CENT, rounding=ROUND_HALF_UP)
+    exact = epay_service.exact_money(amount)
+    if exact is None:
+        raise HTTPException(400, "充值金额最多保留两位小数，请核对金额")
+    amount = exact.quantize(_CENT)
     min_amount = Decimal(str(setting.min_amount)).quantize(_CENT, rounding=ROUND_HALF_UP)
     if amount < min_amount:
         raise HTTPException(
@@ -196,7 +199,7 @@ async def create_recharge_order(
     return order, pay_url, params
 
 
-def _sign_candidates(params: dict[str, str], key: str) -> set[str]:
+def _sign_candidates(params: dict[str, str], key: str, *, include_purchase: bool = False) -> set[str]:
     """算出所有可能的期望签名（统一转大写后比较）。
 
     上游实现的口径并不统一，历史代码只认「全字段 + 直接接 key + 小写」这一种。
@@ -207,8 +210,7 @@ def _sign_candidates(params: dict[str, str], key: str) -> set[str]:
     3. 只签立收通兼容接口的七个字段；
     4. 立收通原生：全字段 + ``&key=`` + 大写。
 
-    每一种都是用商户密钥做的真实校验，多试几种只是兼容不同实现，
-    不会降低安全性。比较时两边都转大写，避免大小写差异误判。
+    七字段只覆盖送单信息，不覆盖付款状态和流水，不能作为入账凭据。
     """
     values = {k: v for k, v in params.items() if k != "sign" and v not in (None, "")}
     candidates: set[str] = set()
@@ -223,6 +225,8 @@ def _sign_candidates(params: dict[str, str], key: str) -> set[str]:
         hashlib.md5(f"{raw_with_type}&key={key}".encode("utf-8")).hexdigest().upper()
     )
 
+    if not include_purchase:
+        return candidates
     whitelist = {k: values[k] for k in _LSPAY_SIGN_FIELDS if k in values}
     if len(whitelist) == len(_LSPAY_SIGN_FIELDS):
         raw_white = "&".join(f"{k}={whitelist[k]}" for k in sorted(whitelist))
@@ -235,11 +239,11 @@ def _sign_candidates(params: dict[str, str], key: str) -> set[str]:
     return candidates
 
 
-def _notify_signature_ok(params: dict[str, str], gateway: PaymentGateway) -> bool:
+def _notify_signature_ok(params: dict[str, str], gateway: PaymentGateway, *, include_purchase: bool = False) -> bool:
     received = str(params.get("sign") or "").strip().upper()
     if not received:
         return False
-    candidates = _sign_candidates(params, (gateway.secret_key or "").strip())
+    candidates = _sign_candidates(params, (gateway.secret_key or "").strip(), include_purchase=include_purchase)
     # 逐个常量时间比较，避免签名校验被计时侧信道利用
     return any(hmac.compare_digest(received, candidate) for candidate in candidates)
 
@@ -260,16 +264,12 @@ def _notify_amount(params: dict[str, str]) -> Decimal | None:
     """
     money = params.get("money")
     if money not in (None, ""):
-        return epay_service.parse_money(money)
+        return epay_service.exact_money(money)
     amount = params.get("amount")
-    if amount in (None, ""):
+    cents = str(amount)
+    if not cents.isascii() or not cents.isdecimal() or len(cents) > 12:
         return None
-    try:
-        return (Decimal(str(amount)) / Decimal(100)).quantize(
-            _CENT, rounding=ROUND_HALF_UP
-        )
-    except (InvalidOperation, ValueError):
-        return None
+    return Decimal(cents) / 100
 
 
 def _notify_trade_no(params: dict[str, str]) -> str:
@@ -379,12 +379,16 @@ async def handle_notify(
             str(params.get("sign") or "").strip().upper(),
         ):
             return False
-        if (params.get("type") != "alipay"
+        if (existing.payment_method not in ("alipay", "wxpay") or params.get("type") != existing.payment_method
                 or str(params.get("pid")) != existing.gateway.merchant_id
                 or params.get("out_trade_no") != trade_no or not params.get("trade_no")
                 or not params.get("money") or params.get("trade_status") != epay_service.TRADE_SUCCESS):
             return False
 
+    if existing.gateway and payment_gateway_service.qr_receipt_scope(existing.gateway):
+        provider_no = _notify_upstream_trade_no(params)
+        if not provider_no or len(provider_no) > 64:
+            return False
     if not _notify_is_paid(params):
         logger.info(
             "Recharge notify non-success status: %s (%s)",

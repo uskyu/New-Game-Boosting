@@ -17,6 +17,7 @@
 
 import hashlib
 import hmac
+import re
 import secrets
 import string
 import time
@@ -132,6 +133,13 @@ def verify_params(params: dict[str, str], key: str) -> dict:
         "money": params.get("money") or "",
         "trade_status": params.get("trade_status") or "",
     }
+
+
+def exact_money(value: object) -> Decimal | None:
+    # 与本站金额字段同精度。比较前不四舍五入，避免把小数点后多余金额当作匹配。
+    if not re.fullmatch(r"[0-9]{1,10}(?:\.[0-9]{1,2}0*)?", str(value)):
+        return None
+    return Decimal(str(value))
 
 
 def parse_money(value: str | Decimal | None) -> Decimal | None:

@@ -506,6 +506,18 @@ class WalletService:
     # ------------------------------------------------------------------
     # Self-service recharge (易支付)
     # ------------------------------------------------------------------
+    async def _existing_receipt(self, order: RechargeOrder, provider_no: str) -> bool:
+        # 旧版微信外跳和早期充值没有 receipt_key。两条索引按流水查，不回填历史订单。
+        same_gateway = (RechargeOrder.gateway_id == order.gateway_id) | RechargeOrder.gateway_id.is_(None)
+        original = select(RechargeOrder.id).where(
+            RechargeOrder.epay_trade_no == provider_no, RechargeOrder.id != order.id, same_gateway,
+        )
+        previous = select(RechargeAttempt.order_id).join(RechargeOrder).where(
+            RechargeAttempt.provider_no == provider_no, RechargeAttempt.paid_at.is_not(None),
+            RechargeAttempt.receipt_key.is_(None), same_gateway,
+        )
+        return await self._db.scalar(original.union_all(previous).limit(1)) is not None
+
     async def complete_recharge(
         self,
         trade_no: str,
@@ -538,6 +550,15 @@ class WalletService:
             logger.warning("Recharge notify for unknown trade_no=%s", trade_no)
             return None
 
+        from app.services.payment_gateway_service import qr_receipt_scope
+
+        scope = qr_receipt_scope(order.gateway) if order.gateway else None
+        if scope and (not epay_trade_no or len(epay_trade_no) > 64):
+            return None
+        if not attempt_trade_no and scope and order.status == RechargeStatus.PENDING:
+            if await self._existing_receipt(order, epay_trade_no):
+                logger.warning("Historical receipt conflict for order=%s; manual review required", order.id)
+                return None
         if attempt_trade_no:
             # 所有回调和补单均先锁本站单，再锁对应的收银台尝试。不同尝试真的都付款时，
             # 不重复加余额，也不能把第二笔误当成同一回调的重放。
@@ -555,12 +576,10 @@ class WalletService:
             if attempt.paid_at is None:
                 if attempt.needs_review:
                     return None
-                if order.gateway and epay_trade_no and order.payment_method == "alipay":
-                    from app.services.payment_gateway_service import qr_receipt_scope
-
-                    scope = qr_receipt_scope(order.gateway)
-                    if scope:
-                        # 一条真实流水不能为两个本站单加款；历史记录和其他协议不回填。
+                if scope and epay_trade_no:
+                    conflict = await self._existing_receipt(order, epay_trade_no)
+                    if not conflict:
+                        # 新数据由唯一键兜住并发回调，支付宝和微信共用同一收款范围。
                         identity = [scope, order.gateway.merchant_id, epay_trade_no]
                         try:
                             async with self._db.begin_nested():
@@ -570,11 +589,13 @@ class WalletService:
                             if getattr(exc.orig, "args", (None,))[0] != 1062:
                                 raise
                             await self._db.refresh(attempt)
-                            attempt.needs_review = True
-                            attempt.last_error = "PAY-012"
-                            attempt.error_at = datetime.now(timezone.utc).replace(tzinfo=None)
-                            await self._db.flush()
-                            return None
+                            conflict = True
+                    if conflict:
+                        attempt.needs_review = True
+                        attempt.last_error = "PAY-012"
+                        attempt.error_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                        await self._db.flush()
+                        return None
                 if attempt.qr_state:
                     attempt.qr_state = "PAID"
                 attempt.qr_ciphertext = None

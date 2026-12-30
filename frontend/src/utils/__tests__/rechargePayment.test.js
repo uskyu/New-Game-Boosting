@@ -299,6 +299,27 @@ describe('站内支付宝收银台', () => {
     qr_image: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAE=',
   }
 
+  it('微信站内创建、关闭、重开均保留微信支付渠道，不执行跳转', async () => {
+    const wx = { ...qr, payment_method: 'wxpay' }
+    store.createRecharge.mockResolvedValue(ok(wx))
+    store.resumeRecharge.mockResolvedValue(ok(wx))
+    await flow.create(6.5, 'wxpay')
+    expect(flow.qr.value.payment_method).toBe('wxpay')
+    flow.closeQr()
+    await flow.query({ ...order, payment_method: 'wxpay', checkout_mode: 'QR' }, true)
+    expect(flow.qr.value.payment_method).toBe('wxpay')
+    expect(submit).not.toHaveBeenCalled()
+  })
+
+  it('金额不符的原单刷新后仍有明确提示，不能重付', async () => {
+    const blocked = { ...order, checkout_mode: 'QR', checkout_warning: '本站 ¥10.00，上游 ¥10.02' }
+    expect(flow.row(blocked).notice.text).toBe(blocked.checkout_warning)
+    expect(flow.row(blocked).canPay).toBe(false)
+    await flow.query(blocked, true)
+    expect(store.resumeRecharge).not.toHaveBeenCalled()
+    expect(flow.row({ ...blocked, status: 'SUCCESS' }).notice).toBeNull()
+  })
+
   it('创建和重开都不提交表单；只显示本站图片，关闭后停止查询', async () => {
     store.createRecharge.mockResolvedValue(ok(qr))
     store.resumeRecharge.mockResolvedValue(ok(qr))

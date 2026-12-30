@@ -1,7 +1,7 @@
 """充值（易支付）用户侧接口与异步回调。
 
 - ``/wallet/recharge/config`` 读取充值入口配置（不含商户密钥）
-- ``/wallet/recharge``        创建充值订单并返回表单或本站支付宝二维码
+- ``/wallet/recharge``        创建充值订单并返回表单或本站支付二维码
 - ``/wallet/recharge/mine``   我的充值记录
 - ``/wallet/recharge/notify`` 易支付回调（**公开无鉴权**，返回纯文本 success/fail）
 """
@@ -14,6 +14,7 @@ from fastapi.responses import PlainTextResponse
 
 from app.api.deps import CurrentUser, DatabaseSession
 from app.api.rate_limit import enforce_user_limit
+from app.models.recharge import RechargeStatus
 from app.schemas.recharge import (
     RechargeActionResponse,
     RechargeEvent,
@@ -50,6 +51,7 @@ async def get_recharge_config(
         pay_methods=[PayMethodOption(**m) for m in methods],
         min_amount=setting.min_amount,
         alipay_mode=gateway.alipay_mode if gateway and enabled else "REDIRECT",
+        wxpay_mode=gateway.wxpay_mode if gateway and enabled else "REDIRECT",
     )
 
 
@@ -58,7 +60,7 @@ async def get_recharge_config(
     response_model=RechargeCreateResponse,
     status_code=status.HTTP_201_CREATED,
     summary="发起充值",
-    description="按网关模式返回外部提交表单或本站支付宝收银台。",
+    description="按网关及支付方式返回外部提交表单或站内收银台。",
 )
 async def create_recharge(
     payload: RechargeCreateRequest,
@@ -151,6 +153,9 @@ async def list_my_recharges(
         item.can_pay = recharge_checkout.can_resume(order, setting)
         if order.attempts and order.attempts[0].qr_state:
             item.checkout_mode = "QR"
+            blocked = recharge_checkout.blocked_attempt(order)
+            if order.status == RechargeStatus.PENDING and blocked:
+                item.checkout_warning = recharge_checkout.mismatch_message(order, blocked)
         items.append(item)
     return RechargeListResponse(
         items=items,

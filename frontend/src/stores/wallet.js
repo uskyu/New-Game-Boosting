@@ -469,6 +469,7 @@ export const useWalletStore = defineStore('wallet', () => {
         enabled: Boolean(data.enabled),
         pay_methods: Array.isArray(data.pay_methods) ? data.pay_methods : [],
         alipay_mode: data.alipay_mode || 'REDIRECT',
+        wxpay_mode: data.wxpay_mode || 'REDIRECT',
         min_amount: data.min_amount != null ? String(data.min_amount) : '1.00',
       }
       return { success: true, data: rechargeConfig.value }
@@ -488,7 +489,7 @@ export const useWalletStore = defineStore('wallet', () => {
       const response = await api.post('/wallet/recharge', {
         amount: toNumber(amount),
         payment_method: paymentMethod,
-      })
+      }, { params: { wxpay_qr: 1 } })
       return { success: true, data: response.data }
     } catch (err) {
       error.value = err.message
@@ -501,7 +502,9 @@ export const useWalletStore = defineStore('wallet', () => {
 
   async function rechargeAction(tradeNo, action) {
     try {
-      const { data } = await api.post(`/wallet/recharge/${encodeURIComponent(tradeNo)}/${action}`, null, { timeout: action === 'resume' ? 26000 : 14000 })
+      const { data } = await api.post(`/wallet/recharge/${encodeURIComponent(tradeNo)}/${action}`, null, {
+        params: { wxpay_qr: 1 }, timeout: action === 'resume' ? 26000 : 14000,
+      })
       return { success: true, data }
     } catch (err) {
       const code = err.status === 429 ? 'PAY-008' : err.original?.response?.data?.detail?.code || 'PAY-005'

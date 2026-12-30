@@ -1,4 +1,4 @@
-"""易支付支付宝站内取码。只有经核实的支付宝 HTTPS 直达码可用于展示。"""
+"""双渠道站内取码。只展示与订单渠道一致的支付宝直达码或微信 Native 付款码。"""
 
 import asyncio
 import base64
@@ -6,7 +6,7 @@ import io
 import json
 import re
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from urllib.parse import urlsplit
 
 import httpx
@@ -22,40 +22,50 @@ class QrResult:
     ciphertext: str | None = field(default=None, repr=False)
     provider_no: str | None = None
     error: str | None = None
+    mismatch: str | None = None
+    quoted_amount: Decimal | None = None
 
 
-def _direct_qr(value: object) -> bool:
-    if not isinstance(value, str) or not re.fullmatch(r"https://qr\.alipay\.com/[!-~]{1,1024}", value):
+def _direct_qr(value: object, method: str) -> bool:
+    if not isinstance(value, str):
+        return False
+    if method == "wxpay":
+        # 微信 Native 付款码有普通路径和 /up 变体；不接受任意唤起链接或网页地址。
+        return bool(re.fullmatch(
+            r"weixin://wxpay/bizpayurl(?:/up)?\?pr=[A-Za-z0-9_-]{1,512}(?:&groupid=[0-9]{1,16})?", value,
+        ))
+    if method != "alipay" or not re.fullmatch(r"https://qr\.alipay\.com/[!-~]{1,1024}", value):
         return False
     parsed = urlsplit(value)
-    return bool(parsed.path.strip("/")) and "\\" not in value and not parsed.fragment
+    return bool(parsed.path.strip("/")) and "\\" not in value and "#" not in value
 
 
-def _parse(data: object, *, merchant: str, number: str, amount: Decimal) -> QrResult:
+def _parse(data: object, *, merchant: str, number: str, amount: Decimal, method: str) -> QrResult:
     if not isinstance(data, dict) or str(data.get("code")) != "1":
         return QrResult(error="PAY-009")
     if isinstance(data.get("data"), dict):
         inner = data["data"]
         if "code" in inner and str(inner["code"]) != "1":
             return QrResult(error="PAY-009")
-        for field_name in ("pid", "type", "out_trade_no", "trade_no", "money", "qrcode"):
-            if field_name in data and field_name in inner and str(data[field_name]) != str(inner[field_name]):
-                return QrResult(error="PAY-011")
+        for key in ("pid", "type", "out_trade_no", "trade_no", "money", "qrcode"):
+            if key not in data or key not in inner or str(data[key]) == str(inner[key]):
+                continue
+            if key == "money" and epay_service.exact_money(data[key]) == epay_service.exact_money(inner[key]) == amount:
+                continue
+            return QrResult(error="PAY-011", mismatch="conflict_" + key)
         data = {**data, **inner}
     provider = str(data.get("trade_no") or "").strip()
-    try:
-        if (
-            str(data.get("pid", merchant)) != merchant or data.get("type", "alipay") != "alipay"
-            or data.get("out_trade_no", number) != number
-            or Decimal(str(data.get("money", amount))) != amount
-            or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", provider)
-        ):
-            return QrResult(error="PAY-011")
-    except InvalidOperation:
-        return QrResult(error="PAY-011")
+    for key, expected in (("pid", merchant), ("type", method), ("out_trade_no", number)):
+        if str(data.get(key, expected)) != expected:
+            return QrResult(error="PAY-011", mismatch=key)
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", provider):
+        return QrResult(error="PAY-011", mismatch="trade_no")
+    price = epay_service.exact_money(data.get("money", amount))
+    if price != amount:
+        return QrResult(error="PAY-011", mismatch="money", quoted_amount=price, provider_no=provider)
     # 真实接口可同时返回 qrcode 和 urlscheme；不打开或编码普通网页、第三方图片。
     value = data.get("qrcode")
-    if not _direct_qr(value):
+    if not _direct_qr(value, method):
         return QrResult(provider_no=provider, error="PAY-010")
     return QrResult(ciphertext=encrypt_text(value), provider_no=provider)
 
@@ -72,25 +82,29 @@ async def _post(url: str, form: dict[str, str]) -> dict:
     return json.loads(body)
 
 
-async def request_code(gateway: PaymentGateway, number: str, amount: Decimal, notify_url: str) -> QrResult:
+async def request_code(
+    gateway: PaymentGateway, number: str, amount: Decimal, notify_url: str, *, method: str,
+) -> QrResult:
     """只发送一次；不跟随重定向，不记录请求体、签名、收款码和上游原文。"""
+    if method not in ("alipay", "wxpay"):
+        return QrResult(error="PAY-011", mismatch="type")
     merchant = gateway.merchant_id.strip()
     url = payment_gateway_service.resolve_mapi_url(gateway)
     fields = epay_service.generate_params({
-        "pid": merchant, "type": "alipay", "out_trade_no": number,
+        "pid": merchant, "type": method, "out_trade_no": number,
         "money": epay_service.format_money(amount), "name": f"账户充值 {amount:.2f}元",
         "notify_url": notify_url, "device": "pc",
     }, gateway.secret_key.strip())
     try:
         data = await asyncio.wait_for(_post(url, fields), timeout=7)
-        return _parse(data, merchant=merchant, number=number, amount=amount)
+        return _parse(data, merchant=merchant, number=number, amount=amount, method=method)
     except (httpx.HTTPError, ValueError, asyncio.TimeoutError):
         return QrResult(error="PAY-009")
 
 
-def render_image(ciphertext: str | None) -> str | None:
+def render_image(ciphertext: str | None, method: str) -> str | None:
     value = decrypt_text(ciphertext)
-    if not _direct_qr(value):
+    if not _direct_qr(value, method):
         return None
     code = qrcode.QRCode(box_size=6, border=4)
     code.add_data(value)

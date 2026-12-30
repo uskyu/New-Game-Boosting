@@ -59,6 +59,9 @@ class PaymentGateway(Base):
     alipay_mode: Mapped[str] = mapped_column(
         String(12), nullable=False, default="REDIRECT", server_default="REDIRECT"
     )
+    wxpay_mode: Mapped[str] = mapped_column(
+        String(12), nullable=False, default="REDIRECT", server_default="REDIRECT"
+    )
     alipay_enabled: Mapped[bool] = mapped_column(
         Boolean(), nullable=False, default=True, server_default="1"
     )

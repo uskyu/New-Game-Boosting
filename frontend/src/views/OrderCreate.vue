@@ -14,7 +14,7 @@ import ViewportAlert from '@/components/ViewportAlert.vue'
 import api from '@/utils/api'
 import { DEFAULT_PAYOUT_DELAY_DAYS, formatFeeRate, formatMoneyFixed, parsePayoutDelay, serviceFeeBreakdown } from '@/utils/display'
 import { getPublishButtonLabel } from '@/utils/humanCopy'
-import { resetOrderForm } from '@/utils/orderTemplates'
+import { rebuildPrioritySeconds, resetOrderForm } from '@/utils/orderTemplates'
 import { measureOrderFlowStage } from '@/utils/orderFlowTiming'
 import { tryDirectImageUpload } from '@/utils/directImageUpload'
 
@@ -421,6 +421,7 @@ async function prefillFromOrder(orderId, mode) {
       notes: order.notes || '',
       boss_contact: order.boss_contact || '',
       max_claims: Number(order.max_claims) || 1,
+      priority_seconds: mode === 'rebuild' ? rebuildPrioritySeconds(order) : 0,
       compensation_enabled: compensation > 0,
       compensation_amount: compensation > 0 ? String(order.compensation_amount) : '',
       payout_delay_days: order.payout_delay_days ?? '',

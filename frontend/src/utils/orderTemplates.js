@@ -1,8 +1,20 @@
+import { parseDate } from './display'
+
 export const ORDER_TEMPLATE_FIELDS = [
   'game_id', 'game_name', 'title', 'price', 'service_type', 'notes',
   'description_raw', 'boss_contact', 'max_claims', 'priority_seconds', 'compensation_amount',
   'payout_delay_days', 'payout_delay_hours', 'min_deposit_required',
 ]
+
+// 重建继承最初设置的时长，不用当前时间或原单剩余秒数。
+export function rebuildPrioritySeconds(order) {
+  if (order.designated_booster_id || order.designated_booster?.id) return 0
+  const created = parseDate(order.created_at)
+  const until = parseDate(order.priority_until)
+  if (!created || !until) return 0
+  const seconds = (until - created) / 1000
+  return Number.isInteger(seconds) && seconds > 0 && seconds <= 86400 ? seconds : 0
+}
 
 export function cleanTemplatePayload(fields = {}) {
   const payload = {}

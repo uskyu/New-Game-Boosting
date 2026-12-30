@@ -38,6 +38,7 @@ class RechargeConfigResponse(BaseModel):
     pay_methods: list[PayMethodOption] = Field(default_factory=list, description="支持的支付方式")
     min_amount: Decimal = Field(description="单笔最低充值金额（元）")
     alipay_mode: CheckoutMode = "REDIRECT"
+    wxpay_mode: CheckoutMode = "REDIRECT"
 
 
 class RechargeCreateRequest(BaseModel):
@@ -63,6 +64,7 @@ class RechargeCreateRequest(BaseModel):
 class RechargeActionResponse(BaseModel):
     checkout_mode: CheckoutMode = "REDIRECT"
     qr_image: str | None = Field(default=None, repr=False)
+    checkout_blocked: bool = False
     trade_no: str
     status: RechargeStatus
     expires_at: datetime | None
@@ -104,6 +106,7 @@ class RechargeResponse(BaseModel):
     expires_at: datetime | None = None
     can_pay: bool = False
     checkout_mode: CheckoutMode = "REDIRECT"
+    checkout_warning: str | None = None
 
     @field_serializer("created_at", "paid_at", "expires_at")
     def serialize_dt(self, value: datetime | None) -> str | None:
@@ -141,6 +144,8 @@ class CheckoutDiagnostics(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     sequence: int
     qr_state: str | None = None
+    qr_mismatch: str | None = None
+    qr_quoted_amount: Decimal | None = None
     trade_no: str
     provider_no: str | None
     paid_at: datetime | None
@@ -286,6 +291,7 @@ class PaymentGatewayCreate(BaseModel):
     """新增一个支付网关。"""
 
     alipay_mode: CheckoutMode = "REDIRECT"
+    wxpay_mode: CheckoutMode = "REDIRECT"
     name: str = Field(..., max_length=50, description="显示名称，例如「马支付」")
     submit_url: str = Field(
         ...,
@@ -321,6 +327,7 @@ class PaymentGatewayUpdate(BaseModel):
     """修改支付网关；``secret_key`` 留空表示保持原密钥不变。"""
 
     alipay_mode: CheckoutMode | None = None
+    wxpay_mode: CheckoutMode | None = None
     name: str = Field(..., max_length=50)
     submit_url: str = Field(..., max_length=500)
     append_submit_php: bool = Field(default=False)
@@ -351,6 +358,7 @@ class PaymentGatewayResponse(BaseModel):
     merchant_id: str
     has_key: bool = Field(description="是否已配置商户密钥")
     alipay_mode: CheckoutMode = "REDIRECT"
+    wxpay_mode: CheckoutMode = "REDIRECT"
     query_url: str | None = None
     alipay_enabled: bool
     wxpay_enabled: bool

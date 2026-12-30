@@ -11,7 +11,7 @@
  * 勾选「自动补 /submit.php」时按基地址理解，未勾选时按完整入口原样使用。
  */
 import { computed, onMounted, reactive, ref } from 'vue'
-import AlipayModePicker from './AlipayModePicker.vue'
+import PaymentChannelModes from './PaymentChannelModes.vue'
 import { useWalletStore } from '@/stores/wallet'
 
 const store = useWalletStore()
@@ -32,24 +32,21 @@ const activeGatewayName = computed(
   () => gatewayList.value.find((gateway) => gateway.is_active)?.name || ''
 )
 
-function emptyDraft() {
+// 旧网关缺少模式时默认跳转。停用渠道提交 REDIRECT，不改动尚未保存的模式选择。
+function channelSettings(gateway) {
+  const alipayEnabled = gateway.alipay_enabled !== false
+  const wxpayEnabled = gateway.wxpay_enabled !== false
   return {
-    name: '',
-    submit_url: '',
-    append_submit_php: true,
-    merchant_id: '',
-    secret_key: '',
-    query_url: '',
-    alipay_mode: 'REDIRECT',
-    alipay_enabled: true,
-    wxpay_enabled: true,
-    enabled: true,
+    alipay_enabled: alipayEnabled,
+    wxpay_enabled: wxpayEnabled,
+    alipay_mode: alipayEnabled && gateway.alipay_mode === 'QR' ? 'QR' : 'REDIRECT',
+    wxpay_mode: wxpayEnabled && gateway.wxpay_mode === 'QR' ? 'QR' : 'REDIRECT',
   }
 }
 
-const newGateway = reactive(emptyDraft())
+const newGateway = reactive(toDraft())
 
-function toDraft(gateway) {
+function toDraft(gateway = {}) {
   return {
     name: gateway.name || '',
     submit_url: gateway.submit_url || '',
@@ -57,9 +54,7 @@ function toDraft(gateway) {
     merchant_id: gateway.merchant_id || '',
     secret_key: '',
     query_url: gateway.query_url || '',
-    alipay_mode: gateway.alipay_mode || 'REDIRECT',
-    alipay_enabled: gateway.alipay_enabled !== false,
-    wxpay_enabled: gateway.wxpay_enabled !== false,
+    ...channelSettings(gateway),
     enabled: gateway.enabled !== false,
   }
 }
@@ -118,14 +113,24 @@ function resolvePreview(rawSubmitUrl, appendSubmitPhp) {
   return `${base}/submit.php`
 }
 
-function supportsQr(draft) {
-  if (!draft.alipay_enabled) return false
-  const submit = resolvePreview(draft.submit_url, draft.append_submit_php)
-  const query = (draft.query_url || '').trim().replace(/\/+$/, '')
-  return ['https://www.mazfu.com/xpay/epay', 'https://api.kpt5.com/xpay/epay'].some(base =>
-    submit === `${base}/submit.php` && (query === `${base}/api.php`
-      || (!query && draft.append_submit_php && !draft.submit_url.trim().replace(/\/+$/, '').endsWith('/submit'))
-      || (base === 'https://www.mazfu.com/xpay/epay' && query === base)))
+const MAZFU_BASE = 'https://www.mazfu.com/xpay/epay'
+const QR_BASES = [MAZFU_BASE, 'https://api.kpt5.com/xpay/epay']
+
+// 两个渠道共用同一条已适配的 mapi 入口；地址不匹配时不自动切换支付模式。
+function resolveQrUrl(draft) {
+  const submit = draft.submit_url.trim().replace(/\/+$/, '')
+  const query = draft.query_url.trim().replace(/\/+$/, '')
+  for (const base of QR_BASES) {
+    const fullEntry = submit === `${base}/submit.php`
+    if (!fullEntry && !(draft.append_submit_php && (submit === base || submit === `${base}/submit`))) continue
+
+    // 与后端 resolve_query_url 一致：/submit 不能推导出同目录的 api.php。
+    const inferQuery = !query && draft.append_submit_php && (submit === base || fullEntry)
+    if (inferQuery || query === `${base}/api.php` || (base === MAZFU_BASE && query === base)) {
+      return `${base}/mapi.php`
+    }
+  }
+  return ''
 }
 
 function submitPreview(gateway) {
@@ -159,8 +164,11 @@ function validateGateway(draft, { requireSecret }) {
   if (!(draft.name || '').trim()) return '请填写网关名称'
   if (!(draft.merchant_id || '').trim()) return '请填写商户号'
   if (requireSecret && !(draft.secret_key || '').trim()) return '请填写商户密钥'
-  if (draft.alipay_mode === 'QR' && !supportsQr(draft)) return '该配置不支持站内二维码，请核对支付宝和查单地址，或手动选择外部跳转'
-  if (!draft.alipay_enabled && !draft.wxpay_enabled) return '请至少勾选一种支付方式'
+  const channels = channelSettings(draft)
+  if (!channels.alipay_enabled && !channels.wxpay_enabled) return '请至少启用一种支付渠道'
+  if ((channels.alipay_mode === 'QR' || channels.wxpay_mode === 'QR') && !resolveQrUrl(draft)) {
+    return '该配置不支持站内支付，请核对提交和查询地址，或手动选择外部跳转'
+  }
 
   const submitError = checkHttpsUrl(draft.submit_url, '提交地址')
   if (submitError) return submitError
@@ -180,9 +188,7 @@ function buildPayload(draft, { includeSecret = false } = {}) {
     append_submit_php: Boolean(draft.append_submit_php),
     merchant_id: (draft.merchant_id || '').trim(),
     query_url: (draft.query_url || '').trim() || null,
-    alipay_mode: draft.alipay_mode,
-    alipay_enabled: Boolean(draft.alipay_enabled),
-    wxpay_enabled: Boolean(draft.wxpay_enabled),
+    ...channelSettings(draft),
     enabled: Boolean(draft.enabled),
   }
   // 编辑时密钥留空 = 保持原密钥，干脆不带该字段
@@ -325,7 +331,7 @@ async function createGateway() {
     type: 'success',
     text: `网关「${result.data?.name || newGateway.name}」已创建，点「设为当前使用」后才会用于新订单`,
   }
-  Object.assign(newGateway, emptyDraft())
+  Object.assign(newGateway, toDraft())
   await loadSettings()
 }
 
@@ -419,15 +425,14 @@ onMounted(loadSettings)
                 </div>
                 <p class="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs text-ink-3">
                   <span>商户号 {{ drafts[gateway.id].merchant_id || '—' }}</span>
-                  <span v-if="drafts[gateway.id].alipay_enabled" class="tag !bg-surface-3 !text-ink-2">支付宝 · {{ gateway.alipay_mode === 'QR' ? '站内二维码' : '外部跳转' }}</span>
-                  <span v-if="drafts[gateway.id].wxpay_enabled" class="tag !bg-surface-3 !text-ink-2">微信</span>
+                  <span v-if="drafts[gateway.id].alipay_enabled" class="tag !bg-surface-3 !text-ink-2">支付宝 · {{ drafts[gateway.id].alipay_mode === 'QR' ? '站内支付' : '外部跳转' }}</span>
+                  <span v-if="drafts[gateway.id].wxpay_enabled" class="tag !bg-surface-3 !text-ink-2">微信支付 · {{ drafts[gateway.id].wxpay_mode === 'QR' ? '站内支付' : '外部跳转' }}</span>
                 </p>
               </div>
             </header>
 
             <p class="mt-2 break-all font-mono text-xs text-ink-2">
-              跳转地址：<span class="text-ink-1">{{ submitPreview(gateway) }}</span>
-              <span v-if="drafts[gateway.id].alipay_mode === 'QR' && supportsQr(drafts[gateway.id])" class="block">支付宝取码地址：{{ submitPreview(gateway).replace(/submit\.php$/, 'mapi.php') }}</span>
+              提交地址：<span class="text-ink-1">{{ submitPreview(gateway) }}</span>
             </p>
             <p v-if="gateway.supports_query === false" class="mt-1 text-[11px] text-ink-3">
               该网关不支持主动查询，支付记录里的「同步状态」会返回不支持。
@@ -494,26 +499,19 @@ onMounted(loadSettings)
                 />
               </div>
 
-              <AlipayModePicker v-model="drafts[gateway.id].alipay_mode" :name="`alipay-mode-${gateway.id}`"
-                :supported="supportsQr(drafts[gateway.id])" />
-              <div class="sm:col-span-2">
-                <label class="label">支付方式</label>
-                <div class="flex flex-wrap items-center gap-x-5">
-                  <label class="flex min-h-[44px] cursor-pointer items-center gap-2 text-sm text-ink-1">
-                    <input v-model="drafts[gateway.id].alipay_enabled" type="checkbox" />
-                    支付宝
-                  </label>
-                  <label class="flex min-h-[44px] cursor-pointer items-center gap-2 text-sm text-ink-1">
-                    <input v-model="drafts[gateway.id].wxpay_enabled" type="checkbox" />
-                    微信
-                  </label>
-                  <label class="flex min-h-[44px] cursor-pointer items-center gap-2 text-sm text-ink-1">
-                    <input v-model="drafts[gateway.id].enabled" type="checkbox" />
-                    启用该网关
-                  </label>
-                </div>
-                <p class="mt-1 text-xs text-ink-3">至少勾选一种支付方式；停用的网关不会用于新订单。</p>
-              </div>
+              <PaymentChannelModes
+                v-model:alipay-enabled="drafts[gateway.id].alipay_enabled"
+                v-model:alipay-mode="drafts[gateway.id].alipay_mode"
+                v-model:wxpay-enabled="drafts[gateway.id].wxpay_enabled"
+                v-model:wxpay-mode="drafts[gateway.id].wxpay_mode"
+                :name="String(gateway.id)"
+                :qr-url="resolveQrUrl(drafts[gateway.id])"
+              />
+              <label class="flex min-h-[44px] cursor-pointer items-center gap-2 text-sm text-ink-1 sm:col-span-2">
+                <input v-model="drafts[gateway.id].enabled" type="checkbox" />
+                启用该网关
+                <span class="text-xs text-ink-2">停用后不再用于新订单</span>
+              </label>
             </div>
 
             <div class="mt-4 flex flex-wrap gap-2">
@@ -612,24 +610,18 @@ onMounted(loadSettings)
           />
         </div>
 
-        <AlipayModePicker v-model="newGateway.alipay_mode" name="alipay-mode-new" :supported="supportsQr(newGateway)" />
-        <div class="sm:col-span-2">
-          <label class="label">支付方式</label>
-          <div class="flex flex-wrap items-center gap-x-5">
-            <label class="flex min-h-[44px] cursor-pointer items-center gap-2 text-sm text-ink-1">
-              <input v-model="newGateway.alipay_enabled" type="checkbox" />
-              支付宝
-            </label>
-            <label class="flex min-h-[44px] cursor-pointer items-center gap-2 text-sm text-ink-1">
-              <input v-model="newGateway.wxpay_enabled" type="checkbox" />
-              微信
-            </label>
-            <label class="flex min-h-[44px] cursor-pointer items-center gap-2 text-sm text-ink-1">
-              <input v-model="newGateway.enabled" type="checkbox" />
-              启用该网关
-            </label>
-          </div>
-        </div>
+        <PaymentChannelModes
+          v-model:alipay-enabled="newGateway.alipay_enabled"
+          v-model:alipay-mode="newGateway.alipay_mode"
+          v-model:wxpay-enabled="newGateway.wxpay_enabled"
+          v-model:wxpay-mode="newGateway.wxpay_mode"
+          name="new"
+          :qr-url="resolveQrUrl(newGateway)"
+        />
+        <label class="flex min-h-[44px] cursor-pointer items-center gap-2 text-sm text-ink-1 sm:col-span-2">
+          <input v-model="newGateway.enabled" type="checkbox" />
+          启用该网关
+        </label>
       </div>
 
       <div class="mt-4">

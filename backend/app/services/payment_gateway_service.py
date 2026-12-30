@@ -153,11 +153,15 @@ def resolve_mapi_url(gateway: PaymentGateway) -> str:
     raise GatewayAddressError("站内二维码仅支持已适配的易支付网关，提交和查单地址须属于同一通道")
 
 
-def validate_alipay_mode(gateway: PaymentGateway) -> None:
-    if gateway.alipay_mode == "REDIRECT":
+def validate_checkout_modes(gateway: PaymentGateway) -> None:
+    if gateway.alipay_mode == gateway.wxpay_mode == "REDIRECT":
         return
-    if gateway.alipay_mode != "QR" or not gateway.alipay_enabled:
-        raise HTTPException(400, "站内二维码模式需要启用支付宝")
+    for mode, enabled, label in (
+        (gateway.alipay_mode, gateway.alipay_enabled, "支付宝"),
+        (gateway.wxpay_mode, gateway.wxpay_enabled, "微信支付"),
+    ):
+        if mode != "REDIRECT" and (mode != "QR" or not enabled):
+            raise HTTPException(400, f"站内支付需要启用{label}")
     try:
         resolve_mapi_url(gateway)
     except GatewayAddressError as exc:
@@ -253,6 +257,7 @@ async def create_gateway(
     merchant_id: str,
     secret_key: str,
     alipay_mode: str = "REDIRECT",
+    wxpay_mode: str = "REDIRECT",
     query_url: str | None = None,
     alipay_enabled: bool = True,
     wxpay_enabled: bool = True,
@@ -280,13 +285,14 @@ async def create_gateway(
         merchant_id=merchant_id,
         secret_key=secret_key,
         alipay_mode=alipay_mode,
+        wxpay_mode=wxpay_mode,
         query_url=query_url,
         alipay_enabled=alipay_enabled,
         wxpay_enabled=wxpay_enabled,
         enabled=enabled,
         is_active=not has_any and enabled,
     )
-    validate_alipay_mode(gateway)
+    validate_checkout_modes(gateway)
     db.add(gateway)
     await db.flush()
     await db.refresh(gateway)
@@ -311,6 +317,7 @@ async def update_gateway(
     merchant_id: str,
     secret_key: str | None = None,
     alipay_mode: str | None = None,
+    wxpay_mode: str | None = None,
     query_url: str | None = None,
     alipay_enabled: bool = True,
     wxpay_enabled: bool = True,
@@ -341,7 +348,9 @@ async def update_gateway(
     gateway.enabled = enabled
     if alipay_mode is not None:
         gateway.alipay_mode = alipay_mode
-    validate_alipay_mode(gateway)
+    if wxpay_mode is not None:
+        gateway.wxpay_mode = wxpay_mode
+    validate_checkout_modes(gateway)
     if secret_key:
         gateway.secret_key = secret_key.strip()
 
@@ -364,7 +373,7 @@ async def activate_gateway(db: AsyncSession, gateway_id: int) -> PaymentGateway:
             detail="该网关配置不完整（地址、商户号、密钥、支付方式），不能设为当前使用",
         )
 
-    validate_alipay_mode(gateway)
+    validate_checkout_modes(gateway)
     await _clear_active(db, except_id=gateway.id)
     gateway.is_active = True
     await db.flush()

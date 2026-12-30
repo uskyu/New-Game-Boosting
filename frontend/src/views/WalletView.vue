@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import PaymentPasswordModal from '@/components/PaymentPasswordModal.vue'
-import AlipayCheckout from '@/components/AlipayCheckout.vue'
+import PaymentCheckout from '@/components/PaymentCheckout.vue'
 import api from '@/utils/api'
 import { canWithdraw, paymentInputError, paymentMode } from '@/utils/paymentPassword'
 import { createRechargeFlow } from '@/utils/rechargePayment'
@@ -70,7 +70,10 @@ const rechargeError = ref('')
 const rechargeMessage = ref({ type: '', text: '' })
 const showRechargeModal = ref(false)
 const paidTrade = ref('')
-const inlineAlipay = computed(() => rechargeConfig.value.alipay_mode === 'QR' && rechargeForm.value.paymentMethod === 'alipay')
+const inlineCheckout = computed(() => {
+  const method = rechargeForm.value.paymentMethod
+  return ['alipay', 'wxpay'].includes(method) && rechargeConfig.value[`${method}_mode`] === 'QR'
+})
 const rechargeList = ref(null)
 const newRecharge = ref(null)
 const copyResult = ref(null)
@@ -106,7 +109,7 @@ function closeRecharge() {
 // 充值记录状态标签统一走 store 的 RECHARGE_STATUS_META（含 FAILED），
 // 避免用户端与后台「支付记录」两处文案各写一份、改一处漏一处。
 function getRechargeMethodLabel(type) {
-  return rechargeConfig.value.pay_methods.find((item) => item.type === type)?.name || type || '-'
+  return rechargeConfig.value.pay_methods.find((item) => item.type === type)?.name || ({ alipay: '支付宝', wxpay: '微信' })[type] || type || '-'
 }
 
 // 充值方式配置到位后默认选中第一项（避免按钮组空选）
@@ -1375,7 +1378,7 @@ onUnmounted(() => {
       </div>
     </teleport>
 
-    <AlipayCheckout v-if="qrCheckout" :checkout="qrCheckout" :now="now" :copy-result="copyResult"
+    <PaymentCheckout v-if="qrCheckout" :checkout="qrCheckout" :now="now" :copy-result="copyResult"
       @close="rechargeFlow.closeQr" @check="rechargeFlow.checkQr(true)" @copy="copyTradeNo" />
 
     <!-- 充值弹窗：点「充值」按钮后在这里填写金额与支付方式 -->
@@ -1425,9 +1428,9 @@ onUnmounted(() => {
                 class="btn-primary w-full py-3"
                 :disabled="submittingRecharge || walletStore.submitting || !rechargeConfig.pay_methods.length"
               >
-                {{ submittingRecharge ? (inlineAlipay ? '获取二维码中…' : '提交中...') : '立即充值' }}
+                {{ submittingRecharge ? (inlineCheckout ? '获取二维码中…' : '提交中...') : '立即充值' }}
               </button>
-              <p class="helper-text">{{ inlineAlipay ? '提交后在本站显示支付宝二维码，付款后自动核对到账。' : '提交后跳转到支付页面完成付款，到账后金额自动计入余额。' }}</p>
+              <p class="helper-text">{{ inlineCheckout ? `提交后在本站显示${getRechargeMethodLabel(rechargeForm.paymentMethod)}二维码，付款后自动核对到账。` : '提交后跳转到支付页面完成付款，到账后金额自动计入余额。' }}</p>
             </div>
           </form>
         </div>

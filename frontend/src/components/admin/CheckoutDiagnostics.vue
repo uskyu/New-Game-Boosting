@@ -21,9 +21,16 @@ const queryLabels = {
 const qrLabels = { ISSUING: '取码中', READY: '已取码', FAILED: '取码失败', PAID: '已付款' }
 const errors = {
   'PAY-012': '上游付款流水被其他尝试使用',
-  'PAY-009': '取码请求未成功', 'PAY-010': '没有可用的支付宝直达码', 'PAY-011': '支付单信息不符',
+  'PAY-009': '取码请求未成功', 'PAY-010': '未返回对应渠道的官方付款码', 'PAY-011': '支付单信息不符',
   'PAY-002': '支付参数异常', 'PAY-003': '未观察到跳转', 'PAY-004': '表单提交异常',
   'PAY-005': '无法确认支付状态', 'PAY-007': '通道不可用',
+}
+const mismatchLabels = {
+  pid: '商户号', type: '支付渠道', out_trade_no: '商户订单号', trade_no: '上游流水号', money: '金额', qrcode: '付款码',
+}
+function mismatchLabel(reason) {
+  const field = mismatchLabels[reason.replace(/^conflict_/, '')] || '订单信息'
+  return reason.startsWith('conflict_') ? `内外层${field}冲突` : `${field}不一致或无效`
 }
 let focus, overflow
 onMounted(() => {
@@ -57,12 +64,19 @@ onBeforeUnmount(() => {
           <p v-if="entry.needs_review" class="message-warning" role="alert">此笔付款存在流水冲突或额外扣款。请按下方单号核对资金和退款，勿重复入账。</p>
           <p class="select-all break-all font-mono">送单号 {{ entry.trade_no }}</p>
           <p v-if="entry.provider_no" class="select-all break-all font-mono">平台流水 {{ entry.provider_no }}</p>
-          <p v-if="entry.qr_state">站内二维码 · {{ qrLabels[entry.qr_state] || '未知状态' }} · {{ formatDateTime(entry.submitted_at) }}</p>
+          <p v-if="entry.qr_state">{{ order.payment_method === 'wxpay' ? '微信' : '支付宝' }}站内二维码 · {{ qrLabels[entry.qr_state] || '未知状态' }} · {{ formatDateTime(entry.submitted_at) }}</p>
           <p v-else>提交表单：{{ entry.submitted_at ? formatDateTime(entry.submitted_at) : '未收到信号' }}</p>
           <p v-if="!entry.qr_state">页面离开：{{ entry.left_at ? formatDateTime(entry.left_at) : '未收到信号' }}</p>
           <p v-if="entry.returned_at">返回钱包：{{ formatDateTime(entry.returned_at) }}</p>
           <p v-if="entry.paid_at" class="font-medium text-success">已确认付款 · {{ formatDateTime(entry.paid_at) }}</p>
           <p v-if="entry.checked_at">上次查单：{{ queryLabels[entry.query_result] || '未知' }} · {{ formatDateTime(entry.checked_at) }}</p>
+          <div v-if="entry.qr_mismatch" class="rounded-lg bg-surface-3 px-3 py-2 text-ink-1">
+            <p class="font-medium">{{ mismatchLabel(entry.qr_mismatch) }}</p>
+            <p v-if="entry.qr_quoted_amount != null" class="tabular-nums">
+              本站 {{ formatPrice(order.amount) }} · 上游 {{ formatPrice(entry.qr_quoted_amount) }}
+            </p>
+            <p v-if="entry.qr_mismatch === 'money'" class="text-ink-2">请核对上游浮动金额设置和实际付款状态，报价不代表已扣款。</p>
+          </div>
           <p v-if="entry.last_error" class="text-warning">{{ entry.last_error }} {{ errors[entry.last_error] }} · {{ formatDateTime(entry.error_at) }}</p>
         </article>
       </section>
