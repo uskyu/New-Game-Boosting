@@ -28,12 +28,16 @@ class PayMethodOption(BaseModel):
     type: str = Field(description="支付方式标识，如 alipay / wxpay")
 
 
+CheckoutMode = Literal["REDIRECT", "QR"]
+
+
 class RechargeConfigResponse(BaseModel):
     """充值入口配置。绝不包含商户密钥。"""
 
     enabled: bool = Field(description="是否已开启充值")
     pay_methods: list[PayMethodOption] = Field(default_factory=list, description="支持的支付方式")
     min_amount: Decimal = Field(description="单笔最低充值金额（元）")
+    alipay_mode: CheckoutMode = "REDIRECT"
 
 
 class RechargeCreateRequest(BaseModel):
@@ -56,22 +60,9 @@ class RechargeCreateRequest(BaseModel):
         return value
 
 
-class RechargeCreateResponse(BaseModel):
-    """发起充值后前端所需的支付表单信息。"""
-
-    trade_no: str = Field(description="商户订单号")
-    amount: Decimal = Field(description="充值金额（元）")
-    pay_url: str = Field(description="支付网关地址，前端以 POST 表单提交")
-    params: dict[str, str] = Field(description="支付表单参数（已含签名）", repr=False)
-    attempt_id: str
-    expires_at: datetime
-
-    @field_serializer("expires_at")
-    def serialize_deadline(self, value: datetime) -> str:
-        return serialize_datetime_utc(value)
-
-
 class RechargeActionResponse(BaseModel):
+    checkout_mode: CheckoutMode = "REDIRECT"
+    qr_image: str | None = Field(default=None, repr=False)
     trade_no: str
     status: RechargeStatus
     expires_at: datetime | None
@@ -85,6 +76,12 @@ class RechargeActionResponse(BaseModel):
     @field_serializer("expires_at")
     def serialize_deadline(self, value: datetime | None) -> str | None:
         return serialize_datetime_utc(value)
+
+
+class RechargeCreateResponse(RechargeActionResponse):
+    amount: Decimal
+    attempt_id: str
+    expires_at: datetime
 
 
 class RechargeEvent(BaseModel):
@@ -106,6 +103,7 @@ class RechargeResponse(BaseModel):
 
     expires_at: datetime | None = None
     can_pay: bool = False
+    checkout_mode: CheckoutMode = "REDIRECT"
 
     @field_serializer("created_at", "paid_at", "expires_at")
     def serialize_dt(self, value: datetime | None) -> str | None:
@@ -142,6 +140,7 @@ class CheckoutDiagnostics(BaseModel):
 
     model_config = ConfigDict(from_attributes=True)
     sequence: int
+    qr_state: str | None = None
     trade_no: str
     provider_no: str | None
     paid_at: datetime | None
@@ -286,6 +285,7 @@ class PaymentSettingUpdate(BaseModel):
 class PaymentGatewayCreate(BaseModel):
     """新增一个支付网关。"""
 
+    alipay_mode: CheckoutMode = "REDIRECT"
     name: str = Field(..., max_length=50, description="显示名称，例如「马支付」")
     submit_url: str = Field(
         ...,
@@ -320,6 +320,7 @@ class PaymentGatewayCreate(BaseModel):
 class PaymentGatewayUpdate(BaseModel):
     """修改支付网关；``secret_key`` 留空表示保持原密钥不变。"""
 
+    alipay_mode: CheckoutMode | None = None
     name: str = Field(..., max_length=50)
     submit_url: str = Field(..., max_length=500)
     append_submit_php: bool = Field(default=False)
@@ -349,6 +350,7 @@ class PaymentGatewayResponse(BaseModel):
     append_submit_php: bool
     merchant_id: str
     has_key: bool = Field(description="是否已配置商户密钥")
+    alipay_mode: CheckoutMode = "REDIRECT"
     query_url: str | None = None
     alipay_enabled: bool
     wxpay_enabled: bool

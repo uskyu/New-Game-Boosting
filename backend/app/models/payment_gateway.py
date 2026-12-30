@@ -56,6 +56,9 @@ class PaymentGateway(Base):
     # 不需要的网关视为不支持查询（不臆造路径）。
     query_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
 
+    alipay_mode: Mapped[str] = mapped_column(
+        String(12), nullable=False, default="REDIRECT", server_default="REDIRECT"
+    )
     alipay_enabled: Mapped[bool] = mapped_column(
         Boolean(), nullable=False, default=True, server_default="1"
     )

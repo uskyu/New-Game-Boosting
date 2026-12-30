@@ -17,6 +17,8 @@ Sign convention for WalletTransaction.amount:
 balance_before / balance_after always snapshot available_balance.
 """
 
+import hashlib
+import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -547,7 +549,35 @@ class WalletService:
             )
             if attempt is None:
                 return None
+            if attempt.qr_state and (not epay_trade_no or (attempt.provider_no and attempt.provider_no != epay_trade_no)):
+                logger.warning("QR payment reference mismatch order=%s attempt=%s", order.id, attempt.sequence)
+                return None
             if attempt.paid_at is None:
+                if attempt.needs_review:
+                    return None
+                if order.gateway and epay_trade_no and order.payment_method == "alipay":
+                    from app.services.payment_gateway_service import qr_receipt_scope
+
+                    scope = qr_receipt_scope(order.gateway)
+                    if scope:
+                        # 一条真实流水不能为两个本站单加款；历史记录和其他协议不回填。
+                        identity = [scope, order.gateway.merchant_id, epay_trade_no]
+                        try:
+                            async with self._db.begin_nested():
+                                attempt.receipt_key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+                                await self._db.flush()
+                        except IntegrityError as exc:
+                            if getattr(exc.orig, "args", (None,))[0] != 1062:
+                                raise
+                            await self._db.refresh(attempt)
+                            attempt.needs_review = True
+                            attempt.last_error = "PAY-012"
+                            attempt.error_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                            await self._db.flush()
+                            return None
+                if attempt.qr_state:
+                    attempt.qr_state = "PAID"
+                attempt.qr_ciphertext = None
                 attempt.paid_at = datetime.now(timezone.utc).replace(tzinfo=None)
                 attempt.provider_no = (epay_trade_no or "")[:64] or None
                 attempt.needs_review = order.status != RechargeStatus.PENDING

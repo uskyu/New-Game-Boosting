@@ -468,6 +468,7 @@ export const useWalletStore = defineStore('wallet', () => {
       rechargeConfig.value = {
         enabled: Boolean(data.enabled),
         pay_methods: Array.isArray(data.pay_methods) ? data.pay_methods : [],
+        alipay_mode: data.alipay_mode || 'REDIRECT',
         min_amount: data.min_amount != null ? String(data.min_amount) : '1.00',
       }
       return { success: true, data: rechargeConfig.value }
@@ -491,7 +492,8 @@ export const useWalletStore = defineStore('wallet', () => {
       return { success: true, data: response.data }
     } catch (err) {
       error.value = err.message
-      return { success: false, code: err.status === 429 ? 'PAY-008' : 'PAY-001', error: err.message }
+      const code = err.status === 429 ? 'PAY-008' : err.original?.response?.data?.detail?.code || 'PAY-001'
+      return { success: false, code, error: err.message }
     } finally {
       submitting.value = false
     }
@@ -499,7 +501,7 @@ export const useWalletStore = defineStore('wallet', () => {
 
   async function rechargeAction(tradeNo, action) {
     try {
-      const { data } = await api.post(`/wallet/recharge/${encodeURIComponent(tradeNo)}/${action}`, null, { timeout: 14000 })
+      const { data } = await api.post(`/wallet/recharge/${encodeURIComponent(tradeNo)}/${action}`, null, { timeout: action === 'resume' ? 26000 : 14000 })
       return { success: true, data }
     } catch (err) {
       const code = err.status === 429 ? 'PAY-008' : err.original?.response?.data?.detail?.code || 'PAY-005'

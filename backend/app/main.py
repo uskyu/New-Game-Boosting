@@ -138,12 +138,15 @@ async def _recharge_sync_loop() -> None:
     多次支付尝试按单提交，外层提交剩余历史单的改动。
     """
     from app.services.recharge_query_service import sync_pending_recharges
+    from app.services.recharge_checkout import purge_expired_codes
 
     while True:
         await asyncio.sleep(RECHARGE_SYNC_INTERVAL_SECONDS)
         try:
             async with async_session_factory() as session:
                 summary = await sync_pending_recharges(session)
+                await session.commit()
+                await purge_expired_codes(session)
                 await session.commit()
             if summary.get("paid"):
                 logger.info(

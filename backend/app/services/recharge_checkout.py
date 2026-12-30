@@ -1,17 +1,20 @@
 """一张本站充值单对应有限次收银台尝试。浏览器信号只作诊断，不参与入账。"""
 
+import asyncio
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from fastapi import HTTPException, Request
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.models.payment_gateway import PaymentGateway
 from app.models.payment_setting import PaymentSetting
 from app.models.recharge import RechargeAttempt, RechargeOrder, RechargeStatus
 from app.schemas.recharge import RechargeActionResponse, RechargeEvent
-from app.services import epay_service, payment_gateway_service, recharge_query_service as queries
+from app.services import alipay_qr, epay_service, payment_gateway_service, recharge_query_service as queries
 
 MAX_ATTEMPTS = 6
 RETRY_INTERVAL = timedelta(seconds=5)
@@ -21,6 +24,15 @@ CLIENT_ERRORS = {"INVALID_PARAMS": "PAY-002", "TIMEOUT": "PAY-003", "SUBMIT_ERRO
 def now_utc() -> datetime:
     # MySQL DATETIME 是秒级；显式截断，避免写库时四舍五入到下一秒。
     return datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
+
+
+async def purge_expired_codes(db: AsyncSession) -> None:
+    ended = select(RechargeOrder.id).where(
+        (RechargeOrder.expires_at <= now_utc()) | (RechargeOrder.status != RechargeStatus.PENDING)
+    )
+    await db.execute(update(RechargeAttempt).where(
+        RechargeAttempt.qr_ciphertext.is_not(None), RechargeAttempt.order_id.in_(ended),
+    ).values(qr_ciphertext=None).execution_options(synchronize_session=False))
 
 
 def _device(request: Request) -> str:
@@ -34,25 +46,47 @@ def _device(request: Request) -> str:
     return platform + (" · 微信内置" if "micromessenger" in ua else " · 浏览器")
 
 
+def qr_checkout(order: RechargeOrder, gateway: PaymentGateway) -> bool:
+    # 模式随首笔尝试固定，后台切换仅影响新充值单，不改变旧单的路由指纹。
+    if order.attempts:
+        return order.attempts[0].qr_state is not None
+    return order.payment_method == "alipay" and gateway.alipay_mode == "QR"
+
+
+def _validate_callback(request: Request, notify_url: str) -> None:
+    origin = urlsplit(notify_url)
+    site = f"{origin.scheme}://{origin.netloc}"
+    if (origin.scheme != "https" or not origin.hostname or origin.username or origin.password
+            or (origin.netloc != request.url.netloc and site not in settings.cors_origins)):
+        raise HTTPException(400, detail={"code": "PAY-007", "message": "站内收银台需要可信的 HTTPS 回调地址"})
+
+
 def issue_attempt(
     order: RechargeOrder, gateway: PaymentGateway, request: Request, notify_url: str, return_url: str,
-) -> tuple[str, dict[str, str]]:
+) -> tuple[str | None, dict[str, str] | None]:
     # 首次沿用原协议；之后用独立前缀，避免与其他本站主单号混淆。
     number = order.trade_no if not order.attempts else epay_service.generate_trade_no(order.user_id, prefix="RCP")
     try:
         fingerprint = queries.gateway_fingerprint(gateway)
-        pay_url, params = epay_service.build_purchase(
-            submit_url=payment_gateway_service.resolve_submit_url(gateway),
-            partner_id=gateway.merchant_id, key=gateway.secret_key,
-            pay_type=order.payment_method, out_trade_no=number,
-            name=f"账户充值 {epay_service.format_money(order.amount)}元", money=order.amount,
-            notify_url=notify_url, return_url=return_url,
-        )
+        qr = qr_checkout(order, gateway)
+        if qr:
+            payment_gateway_service.resolve_mapi_url(gateway)
+            _validate_callback(request, notify_url)
+            pay_url, params = None, None
+        else:
+            pay_url, params = epay_service.build_purchase(
+                submit_url=payment_gateway_service.resolve_submit_url(gateway),
+                partner_id=gateway.merchant_id, key=gateway.secret_key,
+                pay_type=order.payment_method, out_trade_no=number,
+                name=f"账户充值 {epay_service.format_money(order.amount)}元", money=order.amount,
+                notify_url=notify_url, return_url=return_url,
+            )
     except (payment_gateway_service.GatewayAddressError, epay_service.EpayError) as exc:
         raise HTTPException(400, detail={"code": "PAY-007", "message": "支付通道配置异常，请联系管理员"}) from exc
     order.attempts.append(RechargeAttempt(
         sequence=len(order.attempts) + 1, trade_no=number, gateway_fingerprint=fingerprint,
         attempt_id=uuid4().hex, device=_device(request), attempted_at=now_utc(),
+        qr_state="ISSUING" if qr else None,
     ))
     return pay_url, params
 
@@ -61,8 +95,11 @@ def can_resume(order: RechargeOrder, setting: PaymentSetting | None) -> bool:
     gateway = order.gateway
     return bool(
         setting and setting.enabled and order.status == RechargeStatus.PENDING
-        and order.expires_at and order.expires_at > now_utc() and 0 < len(order.attempts) < MAX_ATTEMPTS
-        and gateway and gateway.is_configured and order.payment_method in gateway.enabled_method_types
+        and order.expires_at and order.expires_at > now_utc() and order.attempts
+        and (len(order.attempts) < MAX_ATTEMPTS or order.attempts[-1].qr_state == "READY")
+        and order.attempts[-1].last_error != "PAY-011"
+        and not any(a.needs_review for a in order.attempts)
+        and gateway and gateway.enabled and gateway.is_configured and order.payment_method in gateway.enabled_method_types
     )
 
 
@@ -76,6 +113,8 @@ async def record_event(db: AsyncSession, user_id: int, trade_no: str, payload: R
     if not attempt:
         raise HTTPException(404, detail="未找到这次支付记录")
     now = now_utc()
+    if attempt.qr_state:
+        return
     if payload.event == "SUBMIT":
         attempt.submitted_at = attempt.submitted_at or now
     elif payload.event == "PAGEHIDE":
@@ -100,6 +139,7 @@ async def _owned_order(db: AsyncSession, user_id: int, trade_no: str, *, lock: b
 def _reply(order: RechargeOrder, message: str, code: str | None = None, **kwargs) -> RechargeActionResponse:
     return RechargeActionResponse(
         trade_no=order.trade_no, status=order.status, expires_at=order.expires_at,
+        checkout_mode="QR" if order.attempts and order.attempts[0].qr_state else "REDIRECT",
         message=message, code=code, **kwargs,
     )
 
@@ -110,8 +150,62 @@ def _finished(order: RechargeOrder) -> RechargeActionResponse:
     return _reply(order, "此充值单已结束，请勿继续付款", "PAY-006")
 
 
+QR_ERRORS = {
+    "PAY-009": "支付平台未能返回付款码，请先检查支付状态，勿重复付款。",
+    "PAY-010": "该通道暂未提供可用的支付宝直达码，请联系管理员核对。",
+    "PAY-011": "支付平台返回的订单信息不一致，请联系管理员核对。",
+}
+
+
+async def issue_qr(db: AsyncSession, order: RechargeOrder, request: Request) -> RechargeActionResponse:
+    from app.services.recharge_service import build_notify_urls
+
+    attempt = order.attempts[-1]
+    number, owner, trade_no = attempt.trade_no, order.user_id, order.trade_no
+    gateway = order.gateway
+    attempt.submitted_at = now_utc()
+    # 先持久化唯一送单号，确保先到的真实回调可找到订单，网络期间不持有锁。
+    await db.commit()
+    result = await alipay_qr.request_code(gateway, number, order.amount, build_notify_urls(request)[0])
+    order = await _owned_order(db, owner, trade_no, lock=True)
+    current = order.attempts[-1]
+    if order.status != RechargeStatus.PENDING:
+        if current.trade_no == number and current.paid_at:
+            if result.provider_no and current.provider_no != result.provider_no:
+                current.needs_review = True
+                current.last_error, current.error_at = "PAY-011", now_utc()
+            current.qr_state = "PAID"
+        return _finished(order)
+    if current.trade_no != number or current.qr_state != "ISSUING":
+        return _reply(order, "支付尝试已变更，请检查原单", "PAY-008")
+    current.provider_no = result.provider_no
+    if result.error:
+        current.qr_state = "FAILED"
+        current.last_error, current.error_at = result.error, now_utc()
+        return _reply(order, QR_ERRORS[result.error], result.error, can_pay=result.error == "PAY-009")
+    current.qr_ciphertext = result.ciphertext
+    current.qr_state = "READY"
+    await db.commit()
+    # 与重开走同一个查单闸门：首次展示前也须核实商户、金额、方式和流水。
+    return await checkout_action(db, owner, trade_no, request, resume=True, verify_only=number)
+
+
+async def _show_qr(db: AsyncSession, order: RechargeOrder) -> RechargeActionResponse:
+    attempt = order.attempts[-1]
+    ciphertext = await db.scalar(select(RechargeAttempt.qr_ciphertext).where(
+        RechargeAttempt.order_id == order.id, RechargeAttempt.sequence == attempt.sequence,
+    ))
+    image = await asyncio.to_thread(alipay_qr.render_image, ciphertext)
+    if not image:
+        return _reply(order, "付款码不可用，请联系管理员核对原单", "PAY-010")
+    if order.expires_at <= now_utc():
+        return _reply(order, "支付入口已过期，请勿继续付款", "PAY-006")
+    return _reply(order, "请使用支付宝扫码", can_pay=True, qr_image=image, attempt_id=attempt.attempt_id)
+
+
 async def checkout_action(
     db: AsyncSession, user_id: int, trade_no: str, request: Request, *, resume: bool,
+    verify_only: str | None = None,
 ) -> RechargeActionResponse:
     from app.services.recharge_service import build_notify_urls
 
@@ -125,7 +219,12 @@ async def checkout_action(
     gateway = order.gateway
     if not gateway or not gateway.is_configured:
         return _reply(order, "原支付通道不可用，已付款请联系管理员核对", "PAY-007")
-    if resume and now_utc() - order.attempts[-1].attempted_at < RETRY_INTERVAL:
+    latest = order.attempts[-1]
+    if verify_only and (latest.trade_no != verify_only or latest.qr_state != "READY"):
+        return _reply(order, "原单状态已变化，请重新核对", "PAY-005")
+    if resume and not gateway.enabled:
+        return _reply(order, "原支付通道已停用，请勿继续付款", "PAY-007")
+    if resume and latest.qr_state != "READY" and now_utc() - latest.attempted_at < RETRY_INTERVAL:
         return _reply(order, "刚刚发起了支付，请稍候再试", "PAY-008", can_pay=True)
     if resume:
         setting = await db.get(PaymentSetting, 1)
@@ -149,6 +248,13 @@ async def checkout_action(
     valid = queries.accepted_fingerprints(gateway) if gateway else set()
     if not order.attempts or any(a.gateway_fingerprint not in valid for a in order.attempts):
         return _reply(order, "原支付通道配置已变更，请联系管理员核对", "PAY-007")
+    # 查单与取码响应可能并发，锁外未绑定的流水须与锁内最新值再比一次。
+    for attempt in order.attempts:
+        result = results.get(attempt.trade_no)
+        if (attempt.qr_state and attempt.provider_no and result
+                and result.outcome in (queries.QueryOutcome.PAID, queries.QueryOutcome.UNPAID)
+                and str((result.upstream or {}).get("trade_no")) != attempt.provider_no):
+            results[attempt.trade_no] = queries.QueryResult(queries.QueryOutcome.ERROR, "付款流水不一致")
     outcome = await queries.apply_attempt_results(db, order, results, interactive=True)
     if order.status != RechargeStatus.PENDING:
         return _finished(order)
@@ -158,7 +264,14 @@ async def checkout_action(
         return _reply(order, "暂时无法确认支付状态，请勿重复付款，稍后核对或联系客服", "PAY-005")
     if order.expires_at <= now_utc():
         return _reply(order, "暂未确认到账，支付入口已过期；如已扣款请联系管理员", "PAY-006")
-    if len(order.attempts) >= MAX_ATTEMPTS:
+    latest = order.attempts[-1]
+    if latest.qr_state == "ISSUING" and now_utc() - latest.attempted_at < timedelta(seconds=30):
+        return _reply(order, "正在获取二维码，请稍后重新打开原单", "PAY-008", can_pay=True)
+    if latest.last_error == "PAY-011":
+        return _reply(order, QR_ERRORS["PAY-011"], "PAY-011")
+    if latest.qr_state == "READY" and results[latest.trade_no].outcome != queries.QueryOutcome.UNPAID:
+        return _reply(order, "暂时无法核实付款码，请稍后检查状态", "PAY-005")
+    if len(order.attempts) >= MAX_ATTEMPTS and latest.qr_state != "READY":
         return _reply(order, "本单已达到支付尝试上限，请先核对扣款记录或联系客服", "PAY-008")
     setting = await db.scalar(
         select(PaymentSetting).where(PaymentSetting.id == 1)
@@ -168,7 +281,13 @@ async def checkout_action(
         return _reply(order, "充值或原支付通道已暂停，请勿继续付款", "PAY-007")
     if not resume:
         return _reply(order, "暂未确认付款；如已扣款，请勿重复支付", can_pay=True)
+    if latest.qr_state == "READY":
+        return await _show_qr(db, order)
+    if verify_only or (latest.qr_state and results[latest.trade_no].outcome != queries.QueryOutcome.NOT_FOUND):
+        return _reply(order, "上游已生成订单但付款码不可用，请勿重复付款，请联系客服", "PAY-005")
     pay_url, params = issue_attempt(order, gateway, request, *build_notify_urls(request))
     await db.flush()
+    if order.attempts[-1].qr_state:
+        return await issue_qr(db, order, request)
     return _reply(order, "正在打开收银台", can_pay=True, attempt_id=order.attempts[-1].attempt_id,
                   pay_url=pay_url, params=params)

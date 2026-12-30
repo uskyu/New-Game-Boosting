@@ -401,6 +401,12 @@ async def query_attempts(order: RechargeOrder, gateway: PaymentGateway) -> dict[
                 or data.get("type", order.payment_method) != order.payment_method
             ):
                 return QueryResult(QueryOutcome.ERROR, "支付平台未能确认原订单信息")
+            if attempt.qr_state and (
+                data.get("type") != "alipay" or not data.get("trade_no")
+                or (attempt.provider_no and str(data["trade_no"]) != attempt.provider_no)
+                or _parse_money(data.get("money")) != order.amount
+            ):
+                return QueryResult(QueryOutcome.ERROR, "二维码订单信息未通过核对")
             if result.outcome == QueryOutcome.UNPAID and _parse_money(data.get("money")) not in (Decimal(0), order.amount):
                 return QueryResult(QueryOutcome.AMOUNT_MISMATCH, "支付金额不符，请联系管理员")
         return result

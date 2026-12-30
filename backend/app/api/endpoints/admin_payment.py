@@ -47,6 +47,7 @@ def _gateway_response(gateway: PaymentGateway) -> PaymentGatewayResponse:
         merchant_id=gateway.merchant_id,
         has_key=bool(gateway.secret_key),
         query_url=gateway.query_url,
+        alipay_mode=gateway.alipay_mode,
         alipay_enabled=gateway.alipay_enabled,
         wxpay_enabled=gateway.wxpay_enabled,
         enabled=gateway.enabled,
@@ -170,6 +171,7 @@ async def update_payment_settings(
                 active.alipay_enabled = payload.alipay_enabled
             if payload.wxpay_enabled is not None:
                 active.wxpay_enabled = payload.wxpay_enabled
+            payment_gateway_service.validate_alipay_mode(active)
 
     setting.updated_by = current_admin.id
     await db.flush()
@@ -220,6 +222,7 @@ async def create_payment_gateway(
         merchant_id=payload.merchant_id or "",
         secret_key=payload.secret_key or "",
         query_url=payload.query_url,
+        alipay_mode=payload.alipay_mode,
         alipay_enabled=payload.alipay_enabled,
         wxpay_enabled=payload.wxpay_enabled,
         enabled=payload.enabled,
@@ -248,6 +251,7 @@ async def update_payment_gateway(
         merchant_id=payload.merchant_id or "",
         secret_key=payload.secret_key,
         query_url=payload.query_url,
+        alipay_mode=payload.alipay_mode,
         alipay_enabled=payload.alipay_enabled,
         wxpay_enabled=payload.wxpay_enabled,
         enabled=payload.enabled,

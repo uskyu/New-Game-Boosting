@@ -39,6 +39,7 @@ SUBMIT_SCRIPT = "submit.php"
 QUERY_SCRIPT = "api.php"
 MAZFU_BASE = "https://www.mazfu.com/xpay/epay"
 MAZFU_QUERY = f"{MAZFU_BASE}/{QUERY_SCRIPT}"
+_QR_BASES = (MAZFU_BASE, "https://api.kpt5.com/xpay/epay")
 
 
 class GatewayAddressError(ValueError):
@@ -136,6 +137,33 @@ def resolve_query_url(gateway: PaymentGateway) -> str | None:
 # ---------------------------------------------------------------------------
 
 
+def qr_receipt_scope(gateway: PaymentGateway) -> str | None:
+    try:
+        submit = resolve_submit_url(gateway)
+    except GatewayAddressError:
+        return None
+    return next((base for base in _QR_BASES if submit == f"{base}/{SUBMIT_SCRIPT}"), None)
+
+
+def resolve_mapi_url(gateway: PaymentGateway) -> str:
+    """只把签名请求发往已核实的同一服务商；不接受任意远程 URL。"""
+    base = qr_receipt_scope(gateway)
+    if base and resolve_query_url(gateway) == f"{base}/{QUERY_SCRIPT}":
+        return f"{base}/mapi.php"
+    raise GatewayAddressError("站内二维码仅支持已适配的易支付网关，提交和查单地址须属于同一通道")
+
+
+def validate_alipay_mode(gateway: PaymentGateway) -> None:
+    if gateway.alipay_mode == "REDIRECT":
+        return
+    if gateway.alipay_mode != "QR" or not gateway.alipay_enabled:
+        raise HTTPException(400, "站内二维码模式需要启用支付宝")
+    try:
+        resolve_mapi_url(gateway)
+    except GatewayAddressError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 async def list_gateways(db: AsyncSession) -> list[PaymentGateway]:
     """全部网关，当前启用的排最前，其余按创建顺序。"""
     result = await db.execute(
@@ -224,6 +252,7 @@ async def create_gateway(
     append_submit_php: bool,
     merchant_id: str,
     secret_key: str,
+    alipay_mode: str = "REDIRECT",
     query_url: str | None = None,
     alipay_enabled: bool = True,
     wxpay_enabled: bool = True,
@@ -250,12 +279,14 @@ async def create_gateway(
         append_submit_php=append_submit_php,
         merchant_id=merchant_id,
         secret_key=secret_key,
+        alipay_mode=alipay_mode,
         query_url=query_url,
         alipay_enabled=alipay_enabled,
         wxpay_enabled=wxpay_enabled,
         enabled=enabled,
         is_active=not has_any and enabled,
     )
+    validate_alipay_mode(gateway)
     db.add(gateway)
     await db.flush()
     await db.refresh(gateway)
@@ -279,6 +310,7 @@ async def update_gateway(
     append_submit_php: bool,
     merchant_id: str,
     secret_key: str | None = None,
+    alipay_mode: str | None = None,
     query_url: str | None = None,
     alipay_enabled: bool = True,
     wxpay_enabled: bool = True,
@@ -307,6 +339,9 @@ async def update_gateway(
     gateway.alipay_enabled = alipay_enabled
     gateway.wxpay_enabled = wxpay_enabled
     gateway.enabled = enabled
+    if alipay_mode is not None:
+        gateway.alipay_mode = alipay_mode
+    validate_alipay_mode(gateway)
     if secret_key:
         gateway.secret_key = secret_key.strip()
 
@@ -329,6 +364,7 @@ async def activate_gateway(db: AsyncSession, gateway_id: int) -> PaymentGateway:
             detail="该网关配置不完整（地址、商户号、密钥、支付方式），不能设为当前使用",
         )
 
+    validate_alipay_mode(gateway)
     await _clear_active(db, except_id=gateway.id)
     gateway.is_active = True
     await db.flush()

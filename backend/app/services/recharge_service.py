@@ -129,8 +129,8 @@ async def create_recharge_order(
     amount: Decimal,
     payment_method: str,
     request,
-) -> tuple[RechargeOrder, str, dict[str, str]]:
-    """创建充值订单并返回 (订单, 支付地址, 支付表单参数)。
+) -> tuple[RechargeOrder, str | None, dict[str, str] | None]:
+    """创建充值订单；二维码模式不向浏览器下发付款表单。
 
     使用「当前启用」的网关下单；订单上记录 ``gateway_id`` 与网关名快照，
     之后切换网关不会影响这笔订单的回调验签。
@@ -177,6 +177,7 @@ async def create_recharge_order(
         payment_method=payment_method,
         status=RechargeStatus.PENDING,
         gateway_id=gateway.id,
+        gateway=gateway,
         gateway_name=gateway.name,
     )
     pay_url, params = recharge_checkout.issue_attempt(order, gateway, request, notify_url, return_url)
@@ -369,6 +370,20 @@ async def handle_notify(
     ):
         logger.warning("Recharge notify merchant or channel mismatch: %s", trade_no)
         return False
+
+    attempt = next((a for a in existing.attempts if a.trade_no == trade_no), None)
+    if attempt and attempt.qr_state:
+        # 二维码只接受易支付全字段签名，不能套用旧渠道不含付款状态和流水的兼容签名。
+        if not existing.gateway or not hmac.compare_digest(
+            epay_service.generate_sign(params, existing.gateway.secret_key.strip()).upper(),
+            str(params.get("sign") or "").strip().upper(),
+        ):
+            return False
+        if (params.get("type") != "alipay"
+                or str(params.get("pid")) != existing.gateway.merchant_id
+                or params.get("out_trade_no") != trade_no or not params.get("trade_no")
+                or not params.get("money") or params.get("trade_status") != epay_service.TRADE_SUCCESS):
+            return False
 
     if not _notify_is_paid(params):
         logger.info(

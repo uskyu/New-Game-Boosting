@@ -14,6 +14,9 @@ const problems = {
   'PAY-006': '本地支付入口已过期，不影响已付款订单到账。',
   'PAY-007': '该支付通道已停用，暂时不能继续支付。',
   'PAY-008': '正在检查或操作过于频繁，请稍后再检查。',
+  'PAY-009': '取码失败，请先核对原单，不要重复付款。',
+  'PAY-010': '未获得可用的支付宝二维码，请联系管理员核对。',
+  'PAY-011': '支付平台返回的订单信息不一致，请联系管理员核对。',
 }
 
 // 只限制本地入口，不用前端时钟把待支付订单改判为失败或关闭。
@@ -76,7 +79,67 @@ function consumeReturn(userId, current) {
 }
 
 /** 单个钱包页面只允许一次创建、查单或跳转；签名参数仅出现在本次 POST 的表单中。 */
-export function createRechargeFlow({ store, userId, onCreated, refresh }) {
+export function createRechargeFlow({ store, userId, onCreated, refresh, onPaid }) {
+  const qr = ref(null)
+  let poll = null
+  function closeQr() {
+    clearTimeout(poll)
+    qr.value = null
+  }
+
+  function finishQr(tradeNo, status) {
+    closeQr()
+    confirmed.value = { trade_no: tradeNo, status }
+    if (status === 'SUCCESS') onPaid?.(tradeNo)
+    refresh()
+  }
+
+  function openQr(data, order) {
+    if (data.status !== 'PENDING' || !data.can_pay || !parseDate(data.expires_at)
+      || typeof data.qr_image !== 'string' || !/^data:image\/png;base64,iVBORw0KGgo[A-Za-z0-9+/]+=*$/.test(data.qr_image)) {
+      return warn(order.trade_no, 'PAY-010')
+    }
+    // 只存在本页内存；不进入钱包 store、浏览器缓存或页面地址。
+    qr.value = {
+      trade_no: order.trade_no, status: 'PENDING', amount: order.amount,
+      expires_at: data.expires_at, image: data.qr_image, checking: false,
+      warning: false, note: '', suspended: false,
+    }
+    poll = setTimeout(checkQr, 5000)
+  }
+
+  async function checkQr(manual = false) {
+    const current = qr.value
+    if (!current || current.checking || !mounted || hidden || document.hidden) return
+    clearTimeout(poll)
+    if (!manual && rechargeWindow(current).expired) return
+    current.checking = true
+    let result
+    try {
+      result = await store.checkRecharge(current.trade_no)
+    } catch {
+      // 只重试查询，永不从轮询中创建或续付。
+    }
+    if (!mounted || qr.value !== current) return
+    current.checking = false
+    const data = result?.success && result.data?.trade_no === current.trade_no ? result.data : null
+    if (['SUCCESS', 'CLOSED', 'FAILED'].includes(data?.status)) {
+      finishQr(current.trade_no, data.status)
+      return
+    }
+    const code = data?.code || result?.code
+    if (code === 'PAY-007' || code === 'PAY-011' || code === 'PAY-006') {
+      closeQr()
+      return warn(current.trade_no, code, data?.message)
+    }
+    current.warning = !data || Boolean(code) || data.status !== 'PENDING'
+    current.note = current.warning ? '暂未确认结果，已扣款请勿重复支付。稍后自动再查。'
+      : manual ? '暂未确认到账，请勿重复支付。' : ''
+    if (!hidden && !document.hidden && !rechargeWindow(current).expired) {
+      poll = setTimeout(checkQr, current.warning ? 20000 : 10000)
+    }
+  }
+
   const action = ref(null)
   const notice = ref(null)
   const confirmed = ref(null)
@@ -133,6 +196,8 @@ export function createRechargeFlow({ store, userId, onCreated, refresh }) {
   function leave() {
     if (hidden) return
     hidden = true
+    clearTimeout(poll)
+    if (qr.value) qr.value.suspended = true
     generation++
     cleanupForm()
     if (attempt) {
@@ -145,6 +210,11 @@ export function createRechargeFlow({ store, userId, onCreated, refresh }) {
   function enter() {
     if (!hidden || document.hidden) return
     hidden = false
+    if (qr.value) {
+      qr.value.suspended = false
+      qr.value.warning = true
+      checkQr()
+    }
     if (attempt) {
       consumeReturn(userId, attempt)
       report(attempt, 'RETURN')
@@ -172,6 +242,7 @@ export function createRechargeFlow({ store, userId, onCreated, refresh }) {
   }
 
   function dispose() {
+    closeQr()
     mounted = false
     generation++
     document.removeEventListener('visibilitychange', visibilityChanged)
@@ -218,7 +289,7 @@ export function createRechargeFlow({ store, userId, onCreated, refresh }) {
   }
 
   function begin(kind, tradeNo) {
-    if (action.value || !mounted || hidden || document.hidden) return false
+    if (action.value || qr.value || !mounted || hidden || document.hidden) return false
     action.value = { kind, tradeNo }
     notice.value = null
     return true
@@ -227,16 +298,17 @@ export function createRechargeFlow({ store, userId, onCreated, refresh }) {
   async function create(amount, method) {
     if (!begin('create')) return
     const version = generation
+    const request = action.value
     let result
     try {
       result = await store.createRecharge(amount, method)
     } catch {
       // 网络中断不等于建单失败，更不能自动重试建单。
     }
-    if (!mounted) return
+    if (!mounted || request !== action.value) return
     action.value = null
     if (!result?.success) {
-      const code = result?.code === 'PAY-008' ? 'PAY-008' : 'PAY-001'
+      const code = problems[result?.code] ? result.code : 'PAY-001'
       return `${code} · ${result?.error || problems[code]}`
     }
     const data = result.data || {}
@@ -246,12 +318,16 @@ export function createRechargeFlow({ store, userId, onCreated, refresh }) {
     }
     const order = {
       trade_no: data.trade_no, amount: data.amount ?? amount, payment_method: method,
-      status: 'PENDING', expires_at: data.expires_at, can_pay: true,
+      status: data.status || 'PENDING', expires_at: data.expires_at, can_pay: data.can_pay !== false,
+      ...(data.checkout_mode === 'QR' ? { checkout_mode: 'QR' } : {}),
     }
     onCreated(order)
     // 建单请求期间切到后台也要能找到新单，但不能在返回时突然拉起支付。
     if (generation !== version || document.hidden) return
+    if (['SUCCESS', 'FAILED', 'CLOSED'].includes(data.status)) return finishQr(order.trade_no, data.status)
+    if (data.code) return warn(order.trade_no, data.code, data.message, data.can_pay === true)
     if (rechargeWindow(order).expired) return warn(order.trade_no, 'PAY-006')
+    if (data.checkout_mode === 'QR') return openQr(data, order)
     post(data)
   }
 
@@ -261,6 +337,7 @@ export function createRechargeFlow({ store, userId, onCreated, refresh }) {
     if (!tradeNo || current.status !== 'PENDING' || (resume && !current.canPay)) return
     if (!begin(resume ? 'resume' : 'check', tradeNo)) return
     const version = generation
+    const request = action.value
     let result
     try {
       // resume 自带服务端查单，不串行调用 check，避免重复查询与限频。
@@ -268,7 +345,7 @@ export function createRechargeFlow({ store, userId, onCreated, refresh }) {
     } catch {
       // 按查单结果未知处理，绝不据此再次提交。
     }
-    if (!mounted) return
+    if (!mounted || request !== action.value) return
     action.value = null
     if (generation !== version || document.hidden) return
     const data = result?.data
@@ -280,9 +357,12 @@ export function createRechargeFlow({ store, userId, onCreated, refresh }) {
       return
     }
     if (data.status !== 'PENDING') return warn(tradeNo, 'PAY-005')
-    if (data.code) return warn(tradeNo, data.code, data.message, data.code === 'PAY-008' && data.can_pay === true)
+    if (data.code) return warn(tradeNo, data.code, data.message, ['PAY-008', 'PAY-009'].includes(data.code) && data.can_pay === true)
     const timing = rechargeWindow(data)
     if (timing.expired || rechargeWindow(order).expired) return warn(tradeNo, 'PAY-006')
+    if (resume && timing.canPay && (data.checkout_mode === 'QR' || order.checkout_mode === 'QR')) {
+      return openQr(data, order)
+    }
     if (resume && timing.canPay) return post(data)
     if (resume) return warn(tradeNo, 'PAY-005', data.message)
     notice.value = { tradeNo, text: data.message || '暂未查到付款成功记录。', canPay: timing.canPay }
@@ -291,6 +371,10 @@ export function createRechargeFlow({ store, userId, onCreated, refresh }) {
   // 列表先于查单或计时器确认终态时，不能再跳转或显示超时提示。
   function reconcile(items) {
     const settled = tradeNo => items.some(item => item.trade_no === tradeNo && item.status !== 'PENDING')
+    if (qr.value && settled(qr.value.trade_no)) {
+      const done = items.find(item => item.trade_no === qr.value.trade_no)
+      finishQr(done.trade_no, done.status)
+    }
     if (action.value?.tradeNo && settled(action.value.tradeNo)) {
       generation++
       cleanupForm()
@@ -300,5 +384,5 @@ export function createRechargeFlow({ store, userId, onCreated, refresh }) {
     if (confirmed.value && settled(confirmed.value.trade_no)) confirmed.value = null
   }
 
-  return { action, notice, row, mount, dispose, create, query, reconcile }
+  return { action, notice, row, mount, dispose, create, query, reconcile, qr, checkQr, closeQr }
 }

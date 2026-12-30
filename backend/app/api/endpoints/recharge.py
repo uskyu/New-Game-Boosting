@@ -1,7 +1,7 @@
 """充值（易支付）用户侧接口与异步回调。
 
 - ``/wallet/recharge/config`` 读取充值入口配置（不含商户密钥）
-- ``/wallet/recharge``        创建充值订单并返回支付表单参数
+- ``/wallet/recharge``        创建充值订单并返回表单或本站支付宝二维码
 - ``/wallet/recharge/mine``   我的充值记录
 - ``/wallet/recharge/notify`` 易支付回调（**公开无鉴权**，返回纯文本 success/fail）
 """
@@ -49,6 +49,7 @@ async def get_recharge_config(
         enabled=enabled,
         pay_methods=[PayMethodOption(**m) for m in methods],
         min_amount=setting.min_amount,
+        alipay_mode=gateway.alipay_mode if gateway and enabled else "REDIRECT",
     )
 
 
@@ -57,7 +58,7 @@ async def get_recharge_config(
     response_model=RechargeCreateResponse,
     status_code=status.HTTP_201_CREATED,
     summary="发起充值",
-    description="创建充值订单并返回易支付表单参数（前端以 POST 表单提交到 pay_url）。",
+    description="按网关模式返回外部提交表单或本站支付宝收银台。",
 )
 async def create_recharge(
     payload: RechargeCreateRequest,
@@ -76,11 +77,21 @@ async def create_recharge(
         payment_method=payload.payment_method,
         request=request,
     )
+    first = order.attempts[0]
+    if first.qr_state:
+        attempt_id = first.attempt_id
+        result = await recharge_checkout.issue_qr(db, order, request)
+        return RechargeCreateResponse(
+            **result.model_dump(exclude={"attempt_id"}), amount=order.amount, attempt_id=attempt_id,
+        )
     return RechargeCreateResponse(
         trade_no=order.trade_no,
         amount=order.amount,
+        status=order.status,
+        message="正在打开收银台",
+        can_pay=True,
         expires_at=order.expires_at,
-        attempt_id=order.attempts[0].attempt_id,
+        attempt_id=first.attempt_id,
         pay_url=pay_url,
         params=params,
     )
@@ -93,7 +104,7 @@ async def check_recharge(
     return await _checkout_action(db, current_user.id, trade_no, request, response, resume=False)
 
 
-@router.post("/{trade_no}/resume", summary="核对后为本站原充值单打开新收银台")
+@router.post("/{trade_no}/resume", summary="核对后重开本站充值单，优先复用有效付款码")
 async def resume_recharge(
     trade_no: str, request: Request, response: Response, current_user: CurrentUser, db: DatabaseSession,
 ) -> RechargeActionResponse:
@@ -138,6 +149,8 @@ async def list_my_recharges(
     for order in orders:
         item = RechargeResponse.model_validate(order)
         item.can_pay = recharge_checkout.can_resume(order, setting)
+        if order.attempts and order.attempts[0].qr_state:
+            item.checkout_mode = "QR"
         items.append(item)
     return RechargeListResponse(
         items=items,

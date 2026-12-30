@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import PaymentPasswordModal from '@/components/PaymentPasswordModal.vue'
+import AlipayCheckout from '@/components/AlipayCheckout.vue'
 import api from '@/utils/api'
 import { canWithdraw, paymentInputError, paymentMode } from '@/utils/paymentPassword'
 import { createRechargeFlow } from '@/utils/rechargePayment'
@@ -68,6 +69,8 @@ const rechargeForm = ref({ amount: '', paymentMethod: '' })
 const rechargeError = ref('')
 const rechargeMessage = ref({ type: '', text: '' })
 const showRechargeModal = ref(false)
+const paidTrade = ref('')
+const inlineAlipay = computed(() => rechargeConfig.value.alipay_mode === 'QR' && rechargeForm.value.paymentMethod === 'alipay')
 const rechargeList = ref(null)
 const newRecharge = ref(null)
 const copyResult = ref(null)
@@ -82,14 +85,16 @@ const rechargeFlow = createRechargeFlow({
     refreshRecharge(1)
   },
   refresh: refreshRecharge,
+  onPaid(tradeNo) { paidTrade.value = tradeNo },
 })
-const { action: rechargeAction, notice: rechargeNotice } = rechargeFlow
+const { action: rechargeAction, notice: rechargeNotice, qr: qrCheckout } = rechargeFlow
 const submittingRecharge = computed(() => Boolean(rechargeAction.value))
 
 function openRecharge() {
   if (submittingRecharge.value) return
   rechargeError.value = ''
   rechargeMessage.value = { type: '', text: '' }
+  paidTrade.value = ''
   showRechargeModal.value = true
 }
 
@@ -856,6 +861,7 @@ watch(() => authStore.sessionGeneration, () => {
   historyLoaded.value.recharges = false
   newRecharge.value = null
   rechargeNotice.value = null
+  paidTrade.value = ''
   copyResult.value = null
   showRechargeModal.value = false
 }, { flush: 'sync' })
@@ -1123,6 +1129,7 @@ onUnmounted(() => {
         </template>
 
         <template v-else-if="activeHistoryFilter === 'recharges'">
+          <div v-if="paidTrade" role="status" class="message-success mb-3 break-all">充值已到账 · {{ paidTrade }}</div>
           <div v-if="rechargeNotice && !rechargeNotice.tradeNo" class="message-warning mb-3">
             {{ rechargeNotice.code }} · {{ rechargeNotice.text }}
           </div>
@@ -1154,7 +1161,7 @@ onUnmounted(() => {
                 >{{ item.payLabel }}</button>
               </div>
               <div class="mt-1 flex flex-wrap items-center gap-x-2">
-                <p class="min-w-0 break-all">{{ getRechargeMethodLabel(item.payment_method) }} · 单号 <span class="select-all tabular-nums text-ink-1">{{ item.trade_no || '-' }}</span></p>
+                <p class="min-w-0 break-all">{{ getRechargeMethodLabel(item.payment_method) }}{{ item.checkout_mode === 'QR' ? '扫码' : '' }} · 单号 <span class="select-all tabular-nums text-ink-1">{{ item.trade_no || '-' }}</span></p>
                 <button
                   v-if="item.trade_no" type="button" class="btn-ghost btn-compact min-w-[44px] !px-1 !text-xs"
                   aria-label="复制订单号" @click="copyTradeNo(item.trade_no)"
@@ -1178,7 +1185,11 @@ onUnmounted(() => {
                     :disabled="submittingRecharge" @click="rechargeFlow.query(item)"
                   >{{ item.action === 'check' ? '检查中…' : '检查支付状态' }}</button>
                 </div>
-                <p v-if="item.canPay || item.notice">已扣款请先查状态，不要重复付款。<template v-if="item.canPay">再次支付会打开新收银台，请勿在旧收银台付款。</template></p>
+                <p v-if="item.canPay || item.notice">
+                  已扣款请先查状态，不要重复付款。
+                  <template v-if="item.canPay && item.checkout_mode === 'QR'">点击“立即支付”可重新打开有效二维码。</template>
+                  <template v-else-if="item.canPay">再次支付会打开新收银台，请勿在旧收银台付款。</template>
+                </p>
               </template>
             </article>
           </div>
@@ -1355,7 +1366,7 @@ onUnmounted(() => {
               </button>
             </div>
           </div>
-          <p class="mt-3 text-sm leading-6 text-ink-1">订单已保留。已扣款请勿重复支付；如需重试，请先关闭之前的收银台。</p>
+          <p class="mt-3 text-sm leading-6 text-ink-1">订单已保留。已扣款请勿重复支付。<template v-if="issueOrder?.checkout_mode !== 'QR'">如需重试，请先关闭之前的收银台。</template></p>
           <div v-if="issueOrder" class="mt-4 flex gap-2">
             <button type="button" class="btn-secondary min-h-[44px] flex-1" @click="rechargeFlow.query(issueOrder)">检查支付状态</button>
             <button v-if="issueOrder.canPay" type="button" class="btn-primary min-h-[44px] flex-1" @click="rechargeFlow.query(issueOrder, true)">重新支付</button>
@@ -1363,6 +1374,9 @@ onUnmounted(() => {
         </section>
       </div>
     </teleport>
+
+    <AlipayCheckout v-if="qrCheckout" :checkout="qrCheckout" :now="now" :copy-result="copyResult"
+      @close="rechargeFlow.closeQr" @check="rechargeFlow.checkQr(true)" @copy="copyTradeNo" />
 
     <!-- 充值弹窗：点「充值」按钮后在这里填写金额与支付方式 -->
     <teleport to="body">
@@ -1411,9 +1425,9 @@ onUnmounted(() => {
                 class="btn-primary w-full py-3"
                 :disabled="submittingRecharge || walletStore.submitting || !rechargeConfig.pay_methods.length"
               >
-                {{ submittingRecharge ? '提交中...' : '立即充值' }}
+                {{ submittingRecharge ? (inlineAlipay ? '获取二维码中…' : '提交中...') : '立即充值' }}
               </button>
-              <p class="helper-text">提交后跳转到支付页面完成付款，到账后金额自动计入余额。</p>
+              <p class="helper-text">{{ inlineAlipay ? '提交后在本站显示支付宝二维码，付款后自动核对到账。' : '提交后跳转到支付页面完成付款，到账后金额自动计入余额。' }}</p>
             </div>
           </form>
         </div>

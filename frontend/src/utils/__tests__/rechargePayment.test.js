@@ -291,3 +291,81 @@ describe('充值记录查单、续付与截止时间', () => {
     expect(rechargeWindow({ ...order, status: 'SUCCESS' })).toMatchObject({ canPay: false, expired: false, deadline: '', countdown: '' })
   })
 })
+
+
+describe('站内支付宝收银台', () => {
+  const qr = {
+    ...order, attempt_id: 'a'.repeat(32), checkout_mode: 'QR',
+    qr_image: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAE=',
+  }
+
+  it('创建和重开都不提交表单；只显示本站图片，关闭后停止查询', async () => {
+    store.createRecharge.mockResolvedValue(ok(qr))
+    store.resumeRecharge.mockResolvedValue(ok(qr))
+    await flow.create(6.5, 'alipay')
+    expect(flow.qr.value.image).toBe(qr.qr_image)
+    expect(onCreated.mock.calls[0][0]).not.toHaveProperty('qr_image')
+    expect(session.size).toBe(0)
+    flow.closeQr()
+    await vi.advanceTimersByTimeAsync(12000)
+    expect(store.checkRecharge).not.toHaveBeenCalled()
+    await flow.query(order, true)
+    expect(flow.qr.value.image).toBe(qr.qr_image)
+    expect(store.resumeRecharge).toHaveBeenCalledOnce()
+    expect(submit).not.toHaveBeenCalled()
+  })
+
+  it('自动核对到账只刷新一次，切后台暂停，前台恢复立即检查', async () => {
+    store.createRecharge.mockResolvedValue(ok(qr))
+    await flow.create(6.5, 'alipay')
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(store.checkRecharge).toHaveBeenCalledOnce()
+    visibility(true)
+    await vi.advanceTimersByTimeAsync(11000)
+    expect(store.checkRecharge).toHaveBeenCalledOnce()
+    store.checkRecharge.mockResolvedValue(ok({ ...order, status: 'SUCCESS' }))
+    visibility(false)
+    await vi.advanceTimersByTimeAsync(20000)
+    expect(flow.qr.value).toBeNull()
+    expect(store.checkRecharge).toHaveBeenCalledTimes(2)
+    expect(flow.row(order).status).toBe('SUCCESS')
+    expect(store.resumeRecharge).not.toHaveBeenCalled()
+  })
+
+  it('付款码异常、仅返回网页或错误时不跳转', async () => {
+    for (const patch of [{ qr_image: 'https://bad.invalid/a.png' }, { qr_image: null }, { code: 'PAY-011' }]) {
+      store.createRecharge.mockResolvedValue(ok({ ...purchase, ...qr, ...patch }))
+      await flow.create(6.5, 'alipay')
+      expect(flow.qr.value).toBeNull()
+      expect(flow.notice.value.code).toBe(patch.code || 'PAY-010')
+      expect(submit).not.toHaveBeenCalled()
+    }
+  })
+
+  it('手动查询与定时查询互斥，关闭后忽略迟到的反馈', async () => {
+    store.createRecharge.mockResolvedValue(ok(qr))
+    await flow.create(6.5, 'alipay')
+    let release
+    store.checkRecharge.mockImplementation(() => new Promise(resolve => { release = resolve }))
+    const pending = flow.checkQr(true)
+    await vi.advanceTimersByTimeAsync(11000)
+    expect(store.checkRecharge).toHaveBeenCalledOnce()
+    flow.closeQr()
+    release(ok({ ...qr, status: 'SUCCESS' }))
+    await pending
+    expect(refresh).not.toHaveBeenCalled()
+    expect(flow.qr.value).toBeNull()
+  })
+
+  it('原码过期停止自动查询，仍能手动确认迟到的到账', async () => {
+    store.createRecharge.mockResolvedValue(ok({ ...qr, expires_at: new Date(now + 2000).toISOString() }))
+    await flow.create(6.5, 'alipay')
+    await vi.advanceTimersByTimeAsync(12000)
+    expect(store.checkRecharge).not.toHaveBeenCalled()
+    expect(rechargeWindow(flow.qr.value).expired).toBe(true)
+    store.checkRecharge.mockResolvedValue(ok({ ...qr, status: 'SUCCESS' }))
+    await flow.checkQr(true)
+    expect(flow.qr.value).toBeNull()
+    expect(refresh).toHaveBeenCalledOnce()
+  })
+})

@@ -196,6 +196,11 @@ class RechargeAttempt(Base):
     trade_no: Mapped[str] = mapped_column(String(64), unique=True)
     gateway_fingerprint: Mapped[str] = mapped_column(String(64))
     attempt_id: Mapped[str] = mapped_column(String(32))
+    # NULL 是外部表单；二维码尝试从取码前即落库，重开和查单不重发 mapi。
+    qr_state: Mapped[str | None] = mapped_column(String(12))
+    qr_ciphertext: Mapped[str | None] = mapped_column(Text, deferred=True)
+    # 只在确认收款时占用；旧记录为 NULL，不改变历史资金。
+    receipt_key: Mapped[str | None] = mapped_column(String(64), unique=True)
     provider_no: Mapped[str | None] = mapped_column(String(64))
     paid_at: Mapped[datetime | None]
     needs_review: Mapped[bool] = mapped_column(default=False, server_default="0")
