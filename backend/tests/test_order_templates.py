@@ -47,6 +47,20 @@ async def test_partial_template_and_blank_values_are_normalized(client: AsyncCli
     assert template["payload"] == {"game_name": "王者荣耀"}
 
 
+@pytest.mark.parametrize("seconds", [0, 30, 86400])
+async def test_priority_seconds_round_trip(client: AsyncClient, registered_user: dict, seconds: int):
+    headers = auth_header(registered_user)
+    payload = {**VALID_PAYLOAD, "priority_seconds": seconds}
+    template = await create_template(client, registered_user, payload=payload)
+    assert template["payload"]["priority_seconds"] == seconds
+    listed = (await client.get("/order-templates", headers=headers)).json()
+    assert next(t for t in listed if t["id"] == template["id"])["payload"]["priority_seconds"] == seconds
+    path = f"/order-templates/{template['id']}"
+    updated = await client.patch(path, json={"payload": {**payload, "priority_seconds": 0}}, headers=headers)
+    assert updated.status_code == 200 and updated.json()["payload"]["priority_seconds"] == 0
+    assert (await client.get(path, headers=headers)).json()["payload"]["priority_seconds"] == 0
+
+
 @pytest.mark.parametrize("body", [{"name": None}, {"payload": None}])
 async def test_patch_null_fields_rejected(client: AsyncClient, registered_user: dict, body: dict):
     template = await create_template(client, registered_user)
@@ -55,6 +69,10 @@ async def test_patch_null_fields_rejected(client: AsyncClient, registered_user: 
 
 
 @pytest.mark.parametrize("body", [
+    *({"name": "模板", "payload": {**VALID_PAYLOAD, "priority_seconds": value}}
+      for value in (-1, 86401, 1.5, True, "30")),
+    {"name": "模板", "payload": {**VALID_PAYLOAD, "priority_boosters": [1, 2]}},
+    {"name": "模板", "payload": {**VALID_PAYLOAD, "designated_booster_id": 2}},
     {"name": "模板", "payload": {**VALID_PAYLOAD, "fields": {}}},
     {"name": "模板", "payload": {**VALID_PAYLOAD, "attachments": []}},
     {"name": "模板", "payload": {**VALID_PAYLOAD, "password": "secret"}},

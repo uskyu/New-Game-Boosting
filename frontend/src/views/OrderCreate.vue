@@ -14,7 +14,7 @@ import ViewportAlert from '@/components/ViewportAlert.vue'
 import api from '@/utils/api'
 import { DEFAULT_PAYOUT_DELAY_DAYS, formatFeeRate, formatMoneyFixed, parsePayoutDelay, serviceFeeBreakdown } from '@/utils/display'
 import { getPublishButtonLabel } from '@/utils/humanCopy'
-import { cleanTemplatePayload, resetOrderForm } from '@/utils/orderTemplates'
+import { resetOrderForm } from '@/utils/orderTemplates'
 import { measureOrderFlowStage } from '@/utils/orderFlowTiming'
 import { tryDirectImageUpload } from '@/utils/directImageUpload'
 
@@ -126,15 +126,20 @@ function showInlineError(message) {
 const submitting = ref(false)
 const createActionsBar = ref(null)
 
-function templateFields() {
-  const fields = cleanTemplatePayload(formData.value)
-  delete fields.attachments
-  return fields
+function validatedPrioritySeconds() {
+  const seconds = claimMode.value === 'public' ? Number(formData.value.priority_seconds) : 0
+  if (!Number.isInteger(seconds) || seconds < 0 || seconds > 86400) {
+    showFieldValidation('优先接单时长请输入 0 到 86400 之间的整数', 'priority-seconds')
+    return null
+  }
+  return seconds
 }
 
 async function saveTemplate() {
   if (!templateName.value.trim()) { templateMessage.value = '请输入模板名称'; return }
-  const result = await templatesStore.createTemplate(templateName.value, templateFields())
+  const seconds = validatedPrioritySeconds()
+  if (seconds === null) { saveTemplateOpen.value = false; return }
+  const result = await templatesStore.createTemplate(templateName.value, { ...formData.value, priority_seconds: seconds })
   if (!result.success) { templateMessage.value = result.error; return }
   saveTemplateOpen.value = false; templateName.value = ''; templateMessage.value = '模板已保存'
 }
@@ -142,7 +147,7 @@ async function saveTemplate() {
 function applyTemplate(template) {
   formData.value = resetOrderForm({
     game_id: null, game_name: '', title: '', price: '', service_type: '陪玩', notes: '',
-    description_raw: '', boss_contact: '', max_claims: 1, compensation_enabled: false,
+    description_raw: '', boss_contact: '', max_claims: 1, priority_seconds: 0, compensation_enabled: false,
     compensation_amount: '', min_deposit_enabled: false, min_deposit_required: '',
     payout_delay_days: '', payout_delay_hours: '',
     require_delivery_image: true,
@@ -154,6 +159,7 @@ function applyTemplate(template) {
   // 指定人独立于 formData、不进模板；模板可能带别的 max_claims，指定模式下强制回 1
   if (claimMode.value === 'designated') {
     formData.value.max_claims = 1
+    formData.value.priority_seconds = 0
   }
   if (individualServiceFeeEnabled.value && globalServiceFeeRate.value > 0) {
     formData.value.service_fee_enabled = true
@@ -237,6 +243,7 @@ const formData = ref({
   // 老板ID / 炸单赔偿金 / 到账时效 / 最大接单人数
   boss_contact: '',
   max_claims: 1,
+  priority_seconds: 0,
   compensation_enabled: false,
   compensation_amount: '',
   // 最低保证金要求：开关默认关，开启后填写金额；留空/关闭 = 不限制
@@ -307,13 +314,12 @@ const escrowHint = computed(() => {
 // 接单方式：公开（默认）/ 指定（只有一名指定打手可见可接）。
 // 指定人状态独立于 formData，避免被模板/租户字段影响；max_claims 在指定模式下锁定为 1。
 const claimMode = ref('public')
-const prioritySeconds = ref(0)
 const designatedUser = ref(null)
 
 function setClaimMode(mode) {
   claimMode.value = mode === 'designated' ? 'designated' : 'public'
   if (claimMode.value === 'designated') {
-    prioritySeconds.value = 0
+    formData.value.priority_seconds = 0
     formData.value.max_claims = 1
   }
 }
@@ -571,11 +577,8 @@ async function publishOrder() {
         return
       }
 
-      const seconds = claimMode.value === 'public' ? Number(prioritySeconds.value) : 0
-      if (!Number.isInteger(seconds) || seconds < 0 || seconds > 86400) {
-        showFieldValidation('优先接单时长请输入 0 到 86400 之间的整数', 'priority-seconds')
-        return
-      }
+      const seconds = validatedPrioritySeconds()
+      if (seconds === null) return
       let serviceFeeRate = null
       // null/undefined 视同留空（走全局费率），只有显式填了值才校验
       if (individualServiceFeeEnabled.value && formData.value.service_fee_enabled && formData.value.service_fee_rate != null && formData.value.service_fee_rate !== '') {
@@ -757,10 +760,10 @@ onBeforeUnmount(() => {
     <div v-if="templateMessage" class="message-info">{{ templateMessage }}</div>
 
     <section class="surface-card flex flex-wrap items-center justify-between gap-3 p-4">
-      <div><p class="text-sm font-semibold text-ink-1">订单模板</p><p class="text-xs text-ink-3">保存常用订单字段，附件不会保存</p></div>
+      <div><p class="text-sm font-semibold text-ink-1">订单模板</p><p class="text-xs text-ink-3">保存常用字段和优先接单时长，名单以发单时为准，不保存附件</p></div>
       <div class="flex gap-2">
         <button type="button" class="filter-pill" @click="templateSheetOpen = true">选择模板</button>
-        <button type="button" class="filter-pill-active" @click="saveTemplateOpen = true">保存为模板</button>
+        <button type="button" class="filter-pill-active" @click="templateMessage = ''; saveTemplateOpen = true">保存为模板</button>
       </div>
     </section>
 
@@ -856,7 +859,7 @@ onBeforeUnmount(() => {
           <div v-if="claimMode === 'public'" class="mt-3 border-t border-line-1 pt-3">
             <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
               <label for="priority-seconds" class="text-sm font-medium text-ink-1">优先接单时长（秒）</label>
-              <input id="priority-seconds" v-model="prioritySeconds" type="number" inputmode="numeric" min="0" max="86400" step="1" placeholder="0" class="input !w-28" />
+              <input id="priority-seconds" v-model="formData.priority_seconds" type="number" inputmode="numeric" min="0" max="86400" step="1" placeholder="0" class="input !w-28" />
               <router-link :to="{ name: 'priority-boosters' }" target="_blank" rel="noopener" class="inline-flex min-h-11 items-center text-sm text-primary">管理优先接单名单</router-link>
             </div>
             <p class="mt-1 text-xs leading-5 text-ink-2">0 表示不启用。优先期内仅名单内打手可见、免等待；到期后剩余名额投放大厅，按保证金档位开始倒计时。</p>

@@ -1,6 +1,6 @@
 export const ORDER_TEMPLATE_FIELDS = [
   'game_id', 'game_name', 'title', 'price', 'service_type', 'notes',
-  'description_raw', 'boss_contact', 'max_claims', 'compensation_amount',
+  'description_raw', 'boss_contact', 'max_claims', 'priority_seconds', 'compensation_amount',
   'payout_delay_days', 'payout_delay_hours', 'min_deposit_required',
 ]
 

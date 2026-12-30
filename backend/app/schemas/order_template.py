@@ -18,6 +18,7 @@ class OrderTemplatePayload(BaseModel):
     notes: str | None = Field(default=None, max_length=1000)
     boss_contact: str | None = Field(default=None, max_length=64)
     max_claims: int | None = Field(default=None, ge=1, le=100)
+    priority_seconds: int | None = Field(default=None, ge=0, le=86400, strict=True)
     payout_delay_days: int | None = Field(default=None, ge=0, le=30)
     payout_delay_hours: int | None = Field(default=None, ge=0, le=23)
     compensation_amount: Decimal | None = Field(default=None, gt=0, le=100000)

@@ -7,6 +7,22 @@ describe('order template contract', () => {
     expect(cleanTemplatePayload({ title: '  title ', price: 0, payout_delay_days: 0, notes: ' ', attachments: ['x'] })).toEqual({ title: 'title', price: 0, payout_delay_days: 0 })
   })
 
+  it.each([0, 30, 86400])('保留优先接单 %i 秒，不保存优先名单、指定人或绝对截止时间', seconds => {
+    const payload = cleanTemplatePayload({
+      priority_seconds: seconds, priority_until: '2026-12-30T12:00:00Z',
+      priority_boosters: [3, 4], designated_booster_id: 3, attachments: ['x'],
+    })
+    expect(payload).toEqual({ priority_seconds: seconds })
+    expect(resetOrderForm({ priority_seconds: 0 }, { payload }).priority_seconds).toBe(seconds)
+  })
+
+  it('切换到没有优先时长的旧模板时恢复 0 秒', () => {
+    const defaults = { priority_seconds: 0 }
+    const first = resetOrderForm(defaults, { payload: { priority_seconds: 30 } })
+    expect(first.priority_seconds).toBe(30)
+    expect(resetOrderForm(defaults, { payload: { title: '旧模板' } }).priority_seconds).toBe(0)
+  })
+
   it('resets to empty defaults and keeps current attachments while applying payload', () => {
     const defaults = { game_id: null, title: '', price: '', boss_contact: '', compensation_enabled: false, compensation_amount: '', attachments: ['current'] }
     expect(resetOrderForm(defaults, { payload: { game_id: 2, title: 'New', compensation_amount: 0 } })).toEqual({ ...defaults, game_id: 2, title: 'New', compensation_enabled: true, compensation_amount: 0 })
