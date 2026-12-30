@@ -1,0 +1,298 @@
+name: Released 922ad46 upgrade and recovery
+on:
+  push:
+    branches: [ci/verify-release-922ad46]
+permissions:
+  contents: read
+  packages: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Fetch released images only
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          repo=ghcr.io/uskyu/game-boosting-platform
+          for part in backend frontend; do
+            for rev in b2095664ad6f5f071fc90a1365d2f63a804f1710 922ad4607dacd1e30ce9e34fef211c80c762db52; do
+              img="$repo-$part:sha-$rev"
+              if [[ "$rev" == 922ad46* ]]; then
+                if [[ $part == backend ]]; then digest=sha256:435bc1bdd54778b2a6c05d492e20a13009669a76d245b3e4d741425d3201f4a2; else digest=sha256:e341e71c8c7e443aafd3864b220af00d5552befe279f381bb054f8def657e2af; fi
+                docker pull "$repo-$part@$digest" >/dev/null
+                docker tag "$repo-$part@$digest" "$img"
+                printf 'release %s %s\n' "$part" "$digest"
+              else
+                docker pull "$img" >/dev/null
+              fi
+              test "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$img")" = "$rev"
+              docker tag "$img" "$part:${rev:0:7}"
+              docker image inspect -f '{{.Id}} {{.Os}}/{{.Architecture}}' "$img"
+            done
+          done
+          docker pull mysql:8.2 >/dev/null
+      - name: Verify startup, upgrade, coexistence and fallback with synthetic data
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker network create --internal recharge-test
+          export MYSQL_ROOT_PASSWORD=$(openssl rand -hex 20)
+          export MYSQL_USER=smoke MYSQL_PASSWORD=$(openssl rand -hex 16) MYSQL_DATABASE=checkout_smoke
+          export SECRET_KEY=$(openssl rand -hex 32) DEEPSEEK_API_KEY=unused DEFAULT_ADMIN_PASSWORD=$(openssl rand -hex 16)T1
+          export DEFAULT_ADMIN_EMAIL=admin@example.com DB_URL="mysql+aiomysql://smoke:${MYSQL_PASSWORD}@db:3306/checkout_smoke"
+          export FAKE_MERCHANT_KEY=$(openssl rand -hex 24)
+          for key in MYSQL_PASSWORD MYSQL_ROOT_PASSWORD SECRET_KEY DEFAULT_ADMIN_PASSWORD DB_URL FAKE_MERCHANT_KEY; do printf '::add-mask::%s\n' "${!key}"; done
+          docker run -d --name db --network recharge-test -e MYSQL_ROOT_PASSWORD -e MYSQL_DATABASE -e MYSQL_USER -e MYSQL_PASSWORD mysql:8.2 --default-time-zone=+00:00 --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci >/dev/null
+          sql() { docker exec -i db sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql -h127.0.0.1 -u"$MYSQL_USER" -NB "$MYSQL_DATABASE"'; }
+          for i in {1..75}; do if sql <<< 'SELECT 1' >/dev/null 2>&1; then break; fi; sleep 2; done
+          sql <<< 'SELECT DATABASE(), VERSION(), @@time_zone;'
+          start() {
+            name=$1; tag=$2; shift 2
+            docker run -d --network recharge-test --name "$name" -e DB_URL -e SECRET_KEY -e DEEPSEEK_API_KEY -e DEFAULT_ADMIN_EMAIL -e DEFAULT_ADMIN_PASSWORD -e FAKE_MERCHANT_KEY -e DEBUG=false -e TZ=Asia/Shanghai "$@" backend:"$tag" >/dev/null
+            for i in {1..65}; do
+              if docker exec "$name" python -c 'import urllib.request as u; assert u.urlopen("http://127.0.0.1:8000/health",timeout=3).status==200' 2>/dev/null; then
+                printf 'healthy %s %s\n' "$name" "$tag"; return 0
+              fi
+              if [ "$(docker inspect -f '{{.State.Running}}' "$name")" != true ]; then break; fi
+              sleep 2
+            done
+            docker logs "$name" 2>&1 | grep -E 'alembic.runtime|Error:|Traceback' | cut -c1-160 | tail -10 || true
+            return 1
+          }
+          web() {
+            docker run --network recharge-test -d --name "$1" frontend:"$2" >/dev/null
+            for i in {1..20}; do if docker exec "$1" wget -q -O /dev/null http://127.0.0.1/nginx-health; then break; fi; sleep 1; done
+            docker exec "$1" wget -q -O /dev/null http://127.0.0.1/api/v1/site/settings
+            docker exec "$1" wget -q -O- http://127.0.0.1/ | grep -oE 'assets/index-[a-zA-Z0-9_-]+\.js'
+          }
+          cat > "$RUNNER_TEMP/probe.py" <<'PY'
+          import os, sys, json, urllib.request as url, urllib.parse as parse, asyncio
+          from decimal import Decimal
+          def api(path, payload=None, form=False):
+              data = (parse.urlencode(payload) if form else json.dumps(payload)).encode() if payload is not None else None
+              req = url.Request('http://127.0.0.1:8000/api/v1'+path, method='PUT' if path=='/admin/payment/settings' and data is not None else None, data=data, headers={'Authorization':'Bearer '+token,'Content-Type':'application/x-www-form-urlencoded' if form else 'application/json'})
+              with url.urlopen(req,timeout=10) as r: return r.read().decode().strip() if form else json.load(r)
+          token=''
+          token=api('/auth/login', {'email':os.environ['DEFAULT_ADMIN_EMAIL'],'password':os.environ['DEFAULT_ADMIN_PASSWORD'],'device_id':'checkout-release'})['access_token']
+          base='/wallet/recharge'
+          key=os.environ['FAKE_MERCHANT_KEY'];mode=sys.argv[1]
+          if mode=='old':
+              api('/admin/payment/settings',dict(enabled=True,min_amount=10,pay_address='https://sandbox.invalid/pay',epay_id='12345',epay_key=key,alipay_enabled=True,wxpay_enabled=False))
+          if mode in ('old','new','rollback'):
+              amount={'old':12,'new':31,'rollback':19}[mode]
+              order=api(base,{'amount':amount,'payment_method':'alipay'})
+              assert order['trade_no']==order['params']['out_trade_no'] and order['pay_url'].startswith('https://sandbox.invalid/')
+              assert api(base+'/mine')['items'][0]['trade_no']==order['trade_no']
+              if mode=='new':
+                  assert order['expires_at'] and order['attempt_id']
+                  assert api('/admin/payment/settings')['checkout_minutes']==30
+                  assert any(item['expires_at'] for item in api(base+'/mine')['items'] if float(item['amount'])==12)
+                  assert api('/priority-boosters') == []
+                  assert api('/notifications/unread-count')['important_count'] == 0
+                  assert api('/wallet/payment-password')['withdrawal_ban_reason'] is None
+                  from app.main import app
+                  from app.db.session import async_session_factory,engine
+                  from app.models.recharge import RechargeOrder
+                  from app.services import recharge_checkout
+                  from sqlalchemy import select
+                  from starlette.requests import Request
+                  async def seed_attempt():
+                      async with async_session_factory() as s:
+                          row=await s.scalar(select(RechargeOrder).where(RechargeOrder.trade_no==order['trade_no']))
+                          req=Request({'type':'http','headers':[]})
+                          recharge_checkout.issue_attempt(row,row.gateway,req,'https://sandbox.invalid/notify','https://sandbox.invalid/return')
+                          await s.commit()
+                      await engine.dispose()
+                  asyncio.run(seed_attempt())
+              print(mode,'read/write OK')
+          if mode=='settle':
+              from app.main import app
+              from app.services import epay_service
+              rows=api('/admin/payment/recharges')['items']
+              for value in (12,31,19):
+                  row=next(i for i in rows if Decimal(i['amount'])==value and i['trade_no'].startswith('RCG'))
+                  n=row['trade_no']
+                  if value==31:
+                      assert len(row['attempts'])==2
+                      n=row['attempts'][1]['trade_no'];assert n.startswith('RCP')
+                  fields=epay_service.generate_params({'pid':'12345','trade_no':f'FAKE-{value}','out_trade_no':n,'type':'alipay','money':str(value),'trade_status':'TRADE_SUCCESS'},key)
+                  for repeat in range(2): assert api(base+'/notify',fields,True)=='success'
+              assert Decimal(api('/wallet')['available_balance'])==62
+              print('Original, retry and legacy callbacks credited once each; repeated callbacks harmless')
+          PY
+          probe() { docker exec -i "$1" python - "$2" < "$RUNNER_TEMP/probe.py"; }
+          start previous b209566
+          probe previous old
+          test "$(sql <<< 'SELECT version_num FROM alembic_version')" = 093_recharge_checkout
+          docker exec -i previous python - <<'PY'
+          import asyncio
+          from app.main import app
+          from app.db.session import async_session_factory, engine
+          from app.models import User, Order
+          from sqlalchemy import select, insert
+          async def seed():
+              async with async_session_factory() as db:
+                  uid=await db.scalar(select(User.id).limit(1))
+                  for chunk in range(8):
+                      await db.execute(insert(User.__table__), [dict(username=f'seed_{chunk}_{j}', email=f'u{chunk}_{j}@example.com',hashed_password='not-a-login',is_active=False) for j in range(125)])
+                      await db.execute(insert(Order.__table__), [dict(user_id=uid,game_name='QA',current_rank='A',target_rank='B',price=25,title=f'legacy-{chunk}-{j}',is_archived=True) for j in range(750)])
+                  await db.commit()
+              await engine.dispose()
+          asyncio.run(seed())
+          PY
+          sql <<'SQL'
+          INSERT INTO recharge_orders(trade_no,user_id,amount,payment_method,status,created_at)
+            WITH RECURSIVE seq AS (SELECT 1 n UNION ALL SELECT n+1 FROM seq WHERE n<100)
+            SELECT CONCAT('QRLEGACY',a.n,'X',b.n),(SELECT MAX(id) FROM users),10,'alipay','CLOSED',UTC_TIMESTAMP()-INTERVAL 5 DAY FROM seq a JOIN seq b ON b.n<=67;
+          INSERT INTO recharge_attempts(order_id,`sequence`,trade_no,gateway_fingerprint,attempt_id,device,attempted_at)
+            SELECT id,1,trade_no,REPEAT('0',64),LPAD(id,32,'0'),'synthetic',created_at FROM recharge_orders WHERE trade_no LIKE 'QRLEGACY%';
+          SQL
+          ddl() { sql <<< 'SHOW CREATE TABLE users; SHOW CREATE TABLE orders; SHOW CREATE TABLE payment_gateways; SHOW CREATE TABLE recharge_orders; SHOW CREATE TABLE recharge_attempts;'; }
+          indexes() { sql <<< "SELECT table_name,index_name,non_unique,seq_in_index,column_name FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name IN ('users','orders','payment_gateways','recharge_orders','recharge_attempts') AND index_name NOT IN ('ix_orders_priority_release','uq_recharge_attempts_receipt_key') ORDER BY 1,2,4"; }
+          ddl > "$RUNNER_TEMP/ddl-before.tsv"
+          indexes > "$RUNNER_TEMP/indexes-before.tsv"
+          docker create --name extract backend:922ad46 >/dev/null
+          for f in 094_priority_boosters 095_withdrawal_ban 096_alipay_checkout; do docker cp extract:/app/alembic/versions/$f.py "$RUNNER_TEMP/$f.py"; done
+          started=$(date +%s%3N)
+          docker run --rm --network recharge-test -e DB_URL -e SECRET_KEY -e DEEPSEEK_API_KEY backend:922ad46 python -m alembic upgrade head &
+          migration=$!
+          for i in {1..8}; do sql <<< 'SET SESSION lock_wait_timeout=4; SELECT COUNT(*) FROM orders; UPDATE users SET is_active=0 WHERE id=2;'; done
+          wait "$migration"
+          printf 'DDL elapsed (including startup): %s ms\n' "$(( $(date +%s%3N) - started ))"
+          test "$(sql <<< 'SELECT version_num FROM alembic_version')" = 096_alipay_checkout
+          test "$(sql <<< 'SELECT COUNT(*) FROM recharge_attempts WHERE qr_state IS NULL AND qr_ciphertext IS NULL AND receipt_key IS NULL')" = 6701
+          test "$(sql <<< 'SELECT alipay_mode FROM payment_gateways LIMIT 1')" = REDIRECT
+          test "$(sql <<< "SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='recharge_attempts' AND index_name='uq_recharge_attempts_receipt_key' AND non_unique=0")" = 1
+          indexes | diff -u "$RUNNER_TEMP/indexes-before.tsv" -
+          ddl > "$RUNNER_TEMP/ddl-after.tsv"
+          sql <<< 'SHOW CREATE TABLE publisher_priorities' >> "$RUNNER_TEMP/ddl-after.tsv"
+          test "$(sql <<< 'SELECT COUNT(*) FROM orders WHERE priority_until IS NULL AND priority_release_pending=0')" = 6000
+          test "$(sql <<< 'SELECT COUNT(*) FROM users WHERE withdrawal_ban_reason IS NULL')" = 1001
+          test "$(sql <<< "SELECT COUNT(*) FROM information_schema.key_column_usage WHERE table_schema=DATABASE() AND table_name='publisher_priorities' AND referenced_table_name='users'")" = 2
+          start backend 922ad46
+          web current_web 922ad46
+          probe backend new
+          docker stop previous >/dev/null
+          # Test a fallback ONLY before any priority window or withdrawal restriction is active.
+          # The old image needs all three migration descriptors when retaining revision 096, before any live QR order.
+          docker stop backend >/dev/null
+          start legacy b209566 --network-alias backend -v "$RUNNER_TEMP/094_priority_boosters.py:/app/alembic/versions/094_priority_boosters.py:ro" -v "$RUNNER_TEMP/095_withdrawal_ban.py:/app/alembic/versions/095_withdrawal_ban.py:ro" -v "$RUNNER_TEMP/096_alipay_checkout.py:/app/alembic/versions/096_alipay_checkout.py:ro"
+          probe legacy rollback
+          web old_web b209566
+          docker stop legacy >/dev/null
+          docker start backend >/dev/null
+          for i in {1..40}; do
+            if docker exec backend python -c 'import urllib.request as u; assert u.urlopen("http://127.0.0.1:8000/health",timeout=3).status==200' 2>/dev/null; then break; fi
+            sleep 2
+          done
+          probe backend settle
+          test "$(sql <<< 'SELECT COUNT(*) FROM recharge_attempts')" = 6704
+          test "$(sql <<< 'SELECT COUNT(*) FROM wallet_transactions WHERE recharge_order_id IS NOT NULL')" = 3
+          docker exec -i backend python - <<'PY'
+          import json,os,httpx
+          with httpx.Client(base_url='http://127.0.0.1:8000/api/v1/',timeout=10) as client:
+              auth=client.post('auth/login',json={'email':os.environ['DEFAULT_ADMIN_EMAIL'],'password':os.environ['DEFAULT_ADMIN_PASSWORD'],'device_id':'checkout-release'}).raise_for_status().json()
+              client.headers['Authorization']='Bearer '+auth['access_token']
+              payload={'name':'hosted-ci-template','payload':{'priority_seconds':30,'title':'test'}}
+              created=client.post('order-templates',json=payload).raise_for_status().json()
+              assert client.get('order-templates/'+str(created['id'])).raise_for_status().json()['payload']['priority_seconds']==30
+              payload['payload']['priority_seconds']=86401
+              assert client.patch('order-templates/'+str(created['id']),json=payload).status_code==422
+              print('PASS: saved and fetched 30s template, invalid duration rejected')
+              client.patch('admin/users/2/withdrawal-restriction',json={'banned':True,'reason':'synthetic verification'}).raise_for_status()
+              assert client.get('admin/users/2').raise_for_status().json()['withdrawal_ban_reason']=='synthetic verification'
+              client.patch('admin/users/2/withdrawal-restriction',json={'banned':False}).raise_for_status()
+              assert client.get('admin/users/2').raise_for_status().json()['withdrawal_ban_reason'] is None
+          PY
+          test "$(sql <<< "SELECT COUNT(*) FROM feature_audit WHERE feature='withdrawal_banned' AND target_user_id=2")" = 2
+          docker exec -i backend python - <<'PY'
+          """Release-only runner payload, copied to an isolated image in hosted CI, no network gateways."""
+          import asyncio
+          import base64
+          import io
+          import os
+          from decimal import Decimal
+
+          import httpx
+          from PIL import Image
+          from app.main import app
+          from app.services import alipay_qr, epay_service, recharge_query_service as queries
+          from app.db.session import engine
+
+
+          async def verify():
+              assert engine.url.host == 'db' and engine.url.database == 'checkout_smoke'
+              key = os.environ['FAKE_MERCHANT_KEY']
+              provider = 'https://www.mazfu.com/xpay/epay'
+              checkout = '/api/v1/wallet/recharge'
+              data = {}
+
+              async def issue(url, fields):
+                  assert url == provider + '/mapi.php'
+                  assert epay_service.generate_sign(fields, key) == fields['sign']
+                  assert fields['notify_url'] == 'https://smoke.example.test/api/v1/wallet/recharge/notify'
+                  assert not data
+                  data.update(code=1, pid='12345', trade_no='TEST096', out_trade_no=fields['out_trade_no'],
+                              money=fields['money'], type='alipay', status=0)
+                  return dict(data, qrcode='https://qr.alipay.com/LOCAL-FAKE-ONLY', urlscheme='alipays://local-fake')
+
+              async def query(url, fields):
+                  assert url == provider + '/api.php'
+                  assert fields['out_trade_no'] == data['out_trade_no'] and fields['key'] == key
+                  return dict(data), ''
+
+              alipay_qr._post = issue
+              queries._fetch_upstream = query
+              async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='https://smoke.example.test',trust_env=False) as c:
+                  auth = (await c.post('/api/v1/auth/login', json=dict(email=os.environ['DEFAULT_ADMIN_EMAIL'],
+                               password=os.environ['DEFAULT_ADMIN_PASSWORD'],device_id='checkout-release'))).raise_for_status().json()
+                  c.headers['Authorization'] = 'Bearer ' + auth['access_token']
+                  admin = '/api/v1/admin/payment'
+                  gateways = (await c.get(admin+'/settings')).raise_for_status().json()['gateways']
+                  assert len(gateways) == 1 and gateways[0]['alipay_mode'] == 'REDIRECT'
+                  body = dict(name='QA QR', alipay_mode='QR', submit_url=provider, append_submit_php=True,
+                              query_url=provider, merchant_id='12345', secret_key=key, alipay_enabled=True,wxpay_enabled=False)
+                  gw = (await c.post(admin+'/gateways',json=body)).raise_for_status().json()
+                  assert gw['alipay_mode']=='QR' and not gw['is_active'] and 'secret_key' not in gw
+                  (await c.post(admin+'/gateways/'+str(gw['id'])+'/activate')).raise_for_status()
+                  r = (await c.post(checkout,json={'amount':28,'payment_method':'alipay'})).raise_for_status()
+                  result=r.json(); assert r.headers['cache-control']=='no-store'
+                  assert result['checkout_mode']=='QR' and not result['pay_url'] and not result['params']
+                  assert 'LOCAL-FAKE-ONLY' not in r.text and key not in r.text
+                  raw = base64.b64decode(result['qr_image'].split(',')[1]); Image.open(io.BytesIO(raw)).verify()
+                  route=checkout+'/'+result['trade_no']
+                  reopened=(await c.post(route+'/resume')).raise_for_status().json()
+                  assert reopened['qr_image']==result['qr_image'] and reopened['attempt_id']==result['attempt_id']
+                  mine=(await c.get(checkout+'/mine')).raise_for_status()
+                  assert 'qr_image' not in mine.text and 'ciphertext' not in mine.text
+                  data['status']=1
+                  assert (await c.post(route+'/check')).raise_for_status().json()['status']=='SUCCESS'
+                  body=epay_service.generate_params(dict(pid='12345',trade_no='TEST096',out_trade_no=result['trade_no'],type='alipay',money='28.00',trade_status='TRADE_SUCCESS'),key)
+                  assert (await c.post(checkout+'/notify',data=body)).text=='success'
+                  assert Decimal((await c.get('/api/v1/wallet')).json()['available_balance'])==90
+                  assert not (await c.post(route+'/resume')).json()['qr_image']
+              await engine.dispose()
+              print('PASS: default redirect, QR setting, dual fields, PNG decode, one attempt, signed callback replay, 62 -> 90')
+
+
+          asyncio.run(verify())
+          PY
+          test "$(sql <<< 'SELECT COUNT(*) FROM recharge_attempts WHERE receipt_key IS NOT NULL AND paid_at IS NOT NULL AND qr_ciphertext IS NULL')" = 1
+          test "$(sql <<< 'SELECT COUNT(*) FROM wallet_transactions WHERE recharge_order_id IS NOT NULL')" = 4
+          if docker exec backend python -m alembic downgrade 095_withdrawal_ban > "$RUNNER_TEMP/guard.log" 2>&1; then
+            printf '%s\n' 'Expected downgrade protection, but downgrade succeeded' >&2
+            exit 1
+          fi
+          grep -q '已有二维码网关或支付尝试' "$RUNNER_TEMP/guard.log"
+          test "$(sql <<< 'SELECT version_num FROM alembic_version')" = 096_alipay_checkout
+          printf '%s\n' 'PASS: 093 -> 096, 6000 game orders, 6701 historical attempts, 1001 users, prior indexes, unique receipt index, safe legacy read/write, unsafe downgrade blocked'
+      - name: Keep isolated DDL comparison
+        uses: actions/upload-artifact@v4
+        with:
+          name: mysql-096-synthetic-ddl
+          path: ${{ runner.temp }}/ddl-*.tsv
+          retention-days: 7
