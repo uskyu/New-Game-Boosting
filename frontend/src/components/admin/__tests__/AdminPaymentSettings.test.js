@@ -124,18 +124,31 @@ describe('后台支付渠道', () => {
     expect(store.updatePaymentGateway).not.toHaveBeenCalled()
   })
 
-  it('仅从已适配的成对地址推导取码入口；保存被拒时不降级', async () => {
+  it('任意标准易支付地址都可推导取码入口；跨网关查询被拒，保存失败不降级', async () => {
     const { view } = await renderSettings({ ...gateway, alipay_mode: 'QR', wxpay_mode: 'QR' })
     const draft = view.drafts[12]
-    const url = patch => view.resolveQrUrl({ ...draft, ...patch })
-    expect(url({ submit_url: 'https://example.test/xpay/epay' })).toBe('')
-    expect(url({ submit_url: `${kpt}/submit` })).toBe('')
+    const url = patch => view.resolveQrEndpoint({ ...draft, ...patch })
+    expect(url({ submit_url: 'https://example.test/xpay/epay', append_submit_php: true })).toBe('https://example.test/xpay/epay/mapi.php')
+    expect(url({ submit_url: `${kpt}/submit`, append_submit_php: true })).toBe(`${kpt}/mapi.php`)
     expect(url({ submit_url: `${kpt}/submit.php`, append_submit_php: false })).toBe('')
     expect(url({ submit_url: `${kpt}/submit.php`, append_submit_php: false, query_url: `${kpt}/api.php` })).toBe(`${kpt}/mapi.php`)
+    expect(url({ submit_url: `${kpt}/submit.php`, append_submit_php: false, query_url: 'https://other.test/api.php' })).toBe('')
     expect(url({ query_url: mazfu })).toBe(`${mazfu}/mapi.php`)
     store.updatePaymentGateway.mockResolvedValue({ success: false, error: '配置未保存' })
     await view.saveGateway(gateway)
     expect(view.notice.value.text).toBe('配置未保存')
     expect(view.drafts[12]).toMatchObject({ alipay_mode: 'QR', wxpay_mode: 'QR' })
+  })
+
+  it('只填域名和任意第三方网关可保存，无需固定支付商路径', async () => {
+    const { view } = await renderSettings({ ...gateway, submit_url: 'https://pay.third.test/', append_submit_php: true })
+    view.drafts[12].name = '第三方'
+    view.drafts[12].submit_url = 'https://pay.third.test/'
+    view.drafts[12].append_submit_php = true
+    store.updatePaymentGateway.mockResolvedValue({ success: true, data: { ...view.drafts[12], id: 12 } })
+    await view.saveGateway(gateway)
+    expect(store.updatePaymentGateway).toHaveBeenCalledWith(12, expect.objectContaining({
+      submit_url: 'https://pay.third.test/', append_submit_php: true,
+    }))
   })
 })

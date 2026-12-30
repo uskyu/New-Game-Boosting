@@ -40,7 +40,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.payment_gateway import PaymentGateway
 from app.models.recharge import RechargeOrder, RechargeStatus
-from app.services.epay_service import exact_money
+from app.services.epay_service import exact_money, valid_quoted_money
 from app.services.payment_gateway_service import (
     MAZFU_BASE, MAZFU_QUERY, SUBMIT_SCRIPT, resolve_query_url, resolve_submit_url,
 )
@@ -195,57 +195,26 @@ async def query_gateway_order(
     trade_no: str,
     *,
     expected_amount: Decimal | None = None,
+    allow_quoted: bool = False,
 ) -> QueryResult:
     """按商户单号查询上游订单状态（只读，不动钱、不改本地状态）。
 
-    Args:
-        gateway: 下单时使用的网关（决定查询地址、商户号与密钥）。
-        trade_no: 商户单号，即 ``RechargeOrder.trade_no``。
-        expected_amount: 本地订单金额。给出时会与上游 ``money`` 比对，
-            不一致直接判 ``AMOUNT_MISMATCH``；不给出时只判断「上游是否已收钱」。
-
-    Returns:
-        ``QueryResult``，``outcome`` 含义见 ``QueryOutcome``。
-
-    金额核对放在这里而不是交给调用方，是因为它决定「这笔钱能不能入账」：
-    上游只回「付了 X 元」，X 与订单金额不等时（改价、拆单、上游串单）绝不
-    能按订单金额入账，必须停下来让人看。
+    expected_amount 是订单的下单金额；码支付站内扫码时允许支付商返回略高
+    的浮动应付金额（allow_quoted=True），浮动后的金额就是该笔实际应付金额。
     """
     query_url = resolve_query_url(gateway)
     if not query_url:
-        # 不是每家网关都提供查询接口；显式说明，避免后台反复重试一个不存在的能力
-        return QueryResult(
-            QueryOutcome.UNSUPPORTED,
-            "该网关未配置查询地址，暂不支持自动补单",
-        )
-
+        return QueryResult(QueryOutcome.UNSUPPORTED, "该网关未配置查询地址，暂不支持自动补单")
     merchant_id = (gateway.merchant_id or "").strip()
     secret_key = (gateway.secret_key or "").strip()
     if not merchant_id or not secret_key:
-        return QueryResult(
-            QueryOutcome.ERROR,
-            "网关缺少商户号或商户密钥，无法发起查询",
-        )
-
-    params = {
-        "act": "order",
-        "pid": merchant_id,
-        "key": secret_key,
-        "out_trade_no": trade_no,
-    }
+        return QueryResult(QueryOutcome.ERROR, "网关缺少商户号或商户密钥，无法发起查询")
+    params = {"act": "order", "pid": merchant_id, "key": secret_key, "out_trade_no": trade_no}
     payload, error = await _fetch_upstream(query_url, params)
     if payload is None:
-        logger.warning(
-            "Recharge query failed: trade_no=%s gateway=%s reason=%s",
-            trade_no,
-            gateway.id,
-            error,
-        )
+        logger.warning("Recharge query failed: trade_no=%s gateway=%s reason=%s", trade_no, gateway.id, error)
         return QueryResult(QueryOutcome.ERROR, error)
-
     upstream = _truncate_payload(payload)
-
-    # code 非 1 也可能是鉴权、限流、维护错误。只有明确的无单答复可视为未建单。
     if (
         payload.get("out_trade_no") is not None and str(payload["out_trade_no"]) != trade_no
         or payload.get("pid") is not None and str(payload["pid"]) != merchant_id
@@ -265,47 +234,23 @@ async def query_gateway_order(
         return QueryResult(QueryOutcome.ERROR, "支付平台未能确认订单状态")
     status = _as_int(payload.get("status"))
     if status == 0:
-        # 未支付：用户可能只是还没扫码/还没输密码。订单保持 PENDING，
-        # 下一轮（或用户付款后的回调）还会再查，绝不能在这里改状态。
-        return QueryResult(
-            QueryOutcome.UNPAID,
-            "上游显示买家尚未支付，订单保持待支付",
-            upstream,
-        )
+        # 未支付时仍返回报价，收银台用于按码支付浮动后的金额展示与核对。
+        return QueryResult(QueryOutcome.UNPAID, "上游显示买家尚未支付，订单保持待支付", upstream)
     if status != 1:
-        return QueryResult(
-            QueryOutcome.ERROR,
-            f"上游返回了无法识别的订单状态：{payload.get('status')!r}",
-            upstream,
-        )
-
+        return QueryResult(QueryOutcome.ERROR, f"上游返回了无法识别的订单状态：{payload.get('status')!r}", upstream)
     if expected_amount is not None:
         expected = _parse_money(expected_amount) or Decimal("0.00")
         paid = exact_money(payload.get("money"))
         if paid is None:
-            return QueryResult(
-                QueryOutcome.AMOUNT_MISMATCH,
-                f"上游已支付，但返回的金额无法解析（money={payload.get('money')!r}），需人工核对",
-                upstream,
-            )
-        if paid != expected:
-            logger.warning(
-                "Recharge query amount mismatch: trade_no=%s expected=%s upstream=%s",
-                trade_no,
-                expected,
-                paid,
-            )
-            return QueryResult(
-                QueryOutcome.AMOUNT_MISMATCH,
-                f"上游已支付 ¥{paid:.2f}，与订单金额 ¥{expected:.2f} 不一致，未入账，请人工核对",
-                upstream,
-            )
-
-    return QueryResult(
-        QueryOutcome.PAID,
-        f"上游已支付 ¥{_parse_money(payload.get('money')) or Decimal('0.00'):.2f}",
-        upstream,
-    )
+            return QueryResult(QueryOutcome.AMOUNT_MISMATCH, f"上游已支付，但返回的金额无法解析（money={payload.get('money')!r}），需人工核对", upstream)
+        if allow_quoted:
+            accepted = valid_quoted_money(payload.get("money"), payable_for=expected)
+            if accepted is None:
+                return QueryResult(QueryOutcome.AMOUNT_MISMATCH, f"上游已支付 ¥{paid:.2f}，低于订单金额 ¥{expected:.2f}，未入账，请人工核对", upstream)
+        elif paid != expected:
+            logger.warning("Recharge query amount mismatch: trade_no=%s expected=%s upstream=%s", trade_no, expected, paid)
+            return QueryResult(QueryOutcome.AMOUNT_MISMATCH, f"上游已支付 ¥{paid:.2f}，与订单金额 ¥{expected:.2f} 不一致，未入账，请人工核对", upstream)
+    return QueryResult(QueryOutcome.PAID, f"上游已支付 ¥{_parse_money(payload.get('money')) or Decimal('0.00'):.2f}", upstream)
 
 
 async def _load_gateway(
@@ -361,7 +306,7 @@ async def sync_recharge_order(
         results = await query_attempts(order, gateway)
         return await apply_attempt_results(db, order, results)
     result = await query_gateway_order(
-        gateway, order.trade_no, expected_amount=order.amount
+        gateway, order.trade_no, expected_amount=order.amount, allow_quoted=True
     )
     return await apply_query_result(db, order, result)
 
@@ -392,12 +337,16 @@ async def query_attempts(order: RechargeOrder, gateway: PaymentGateway) -> dict[
             return QueryResult(QueryOutcome.ERROR, "原支付通道配置已变更，请联系管理员核对")
         try:
             result = await asyncio.wait_for(
-                query_gateway_order(gateway, attempt.trade_no, expected_amount=order.amount), timeout=7
+                query_gateway_order(
+                    gateway, attempt.trade_no,
+                    expected_amount=order.amount, allow_quoted=True,
+                ), timeout=7
             )
         except (asyncio.TimeoutError, httpx.HTTPError, ValueError):
             return QueryResult(QueryOutcome.ERROR, "支付平台查单暂不可用")
         if result.outcome in (QueryOutcome.PAID, QueryOutcome.UNPAID):
             data = result.upstream or {}
+
             for key, expected in (
                 ("out_trade_no", attempt.trade_no), ("pid", gateway.merchant_id), ("type", order.payment_method),
             ):
@@ -411,10 +360,28 @@ async def query_attempts(order: RechargeOrder, gateway: PaymentGateway) -> dict[
                     or (attempt.provider_no and str(data["trade_no"]) != attempt.provider_no)
                 ):
                     return QueryResult(QueryOutcome.ERROR, "二维码付款流水不一致", mismatch="trade_no")
-                if exact_money(data.get("money")) != order.amount:
-                    return QueryResult(QueryOutcome.AMOUNT_MISMATCH, "二维码金额不一致", data, mismatch="money")
-            if result.outcome == QueryOutcome.UNPAID and exact_money(data.get("money")) not in (Decimal(0), order.amount):
-                return QueryResult(QueryOutcome.AMOUNT_MISMATCH, "支付金额不符，请联系管理员")
+                quote = exact_money(data.get("money"))
+                if quote is None or quote <= 0:
+                    return QueryResult(QueryOutcome.AMOUNT_MISMATCH, "二维码金额无法识别", data, mismatch="money")
+                if valid_quoted_money(quote, payable_for=order.amount) is None:
+                    return QueryResult(QueryOutcome.AMOUNT_MISMATCH, "二维码金额低于订单金额或无法识别", data, mismatch="money")
+                if order.payable_amount is not None and quote != exact_money(order.payable_amount):
+                    return QueryResult(QueryOutcome.AMOUNT_MISMATCH, "二维码报价与已确认应付金额不一致", data, mismatch="money")
+                if order.payable_amount is None:
+                    order.payable_amount = quote
+                if attempt.qr_quoted_amount is None:
+                    attempt.qr_quoted_amount = quote
+            else:
+                quote = exact_money(data.get("money"))
+                if quote is not None and quote > 0:
+                    if valid_quoted_money(quote, payable_for=order.amount) is None:
+                        return QueryResult(QueryOutcome.AMOUNT_MISMATCH, "支付金额低于订单金额或无法识别")
+                    if order.payable_amount is None:
+                        order.payable_amount = quote
+                    if attempt.qr_quoted_amount is None:
+                        attempt.qr_quoted_amount = quote
+                elif result.outcome == QueryOutcome.UNPAID and quote not in (None, Decimal(0)):
+                    return QueryResult(QueryOutcome.AMOUNT_MISMATCH, "支付金额无法识别")
         return result
 
     attempts = order.attempts
@@ -429,6 +396,13 @@ async def apply_attempt_results(
     paid = []
     for number, result in results.items():
         if result.outcome == QueryOutcome.PAID:
+            quote = exact_money((result.upstream or {}).get("money"))
+            if quote is not None and quote > 0 and valid_quoted_money(quote, payable_for=order.amount) is not None:
+                if order.payable_amount is None:
+                    order.payable_amount = quote
+                for a in order.attempts:
+                    if a.trade_no == number and a.qr_quoted_amount is None:
+                        a.qr_quoted_amount = quote
             paid.append(await apply_query_result(db, order, result, attempt_trade_no=number))
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     for attempt in order.attempts:
@@ -436,11 +410,26 @@ async def apply_attempt_results(
         if result is None:
             continue
         if attempt.qr_state and not attempt.paid_at and not attempt.needs_review:
+            data = result.upstream or {}
+            quote = exact_money(data.get("money"))
+            if quote is not None and quote > 0 and valid_quoted_money(quote, payable_for=order.amount) is not None:
+                if attempt.qr_quoted_amount is None:
+                    attempt.qr_quoted_amount = quote
+                if order.payable_amount is None:
+                    order.payable_amount = quote
+                # 只有已下发的付款码才能按已确认报价解除金额异常；旧失败尝试
+                # 没有可用付款码，继续保持拦截。
+                if (attempt.qr_state == "READY" and attempt.qr_mismatch == "money"
+                        and order.payable_amount == quote):
+                    attempt.qr_quoted_amount = quote
+                    attempt.qr_mismatch = None
+                    attempt.last_error = None
+                    attempt.error_at = None
             reason = "money" if result.outcome == QueryOutcome.AMOUNT_MISMATCH else result.mismatch
             if reason and not attempt.qr_mismatch:
                 attempt.qr_mismatch = reason
                 if reason == "money":
-                    attempt.qr_quoted_amount = exact_money((result.upstream or {}).get("money"))
+                    attempt.qr_quoted_amount = quote
         # 定时对账仅在结论变化时记录，避免周期性重写所有待支付记录。
         if interactive or attempt.query_result != result.outcome.value:
             attempt.query_result = result.outcome.value
@@ -465,6 +454,10 @@ async def apply_query_result(
         key: value for key, value in (result.upstream or {}).items()
         if key in {"code", "status", "pid", "type", "trade_no", "out_trade_no", "money", "addtime", "endtime"}
     }, ensure_ascii=False)
+    quote = exact_money((result.upstream or {}).get("money"))
+    if quote is not None and quote > 0 and valid_quoted_money(quote, payable_for=order.amount) is not None:
+        if order.payable_amount is None:
+            order.payable_amount = quote
     wallet_service = get_wallet_service(db)
     completed = await wallet_service.complete_recharge(
         order.trade_no,
@@ -486,12 +479,12 @@ async def apply_query_result(
     logger.info(
         "Recharge order recovered by query: trade_no=%s amount=%s upstream_trade_no=%s",
         order.trade_no,
-        order.amount,
+        order.effective_amount,
         completed.epay_trade_no,
     )
     return QueryResult(
         QueryOutcome.PAID,
-        f"补单成功：上游已支付，已入账 ¥{Decimal(str(order.amount)).quantize(_CENT, rounding=ROUND_HALF_UP):.2f}",
+        f"补单成功：上游已支付，已入账 ¥{Decimal(str(order.effective_amount)).quantize(_CENT, rounding=ROUND_HALF_UP):.2f}",
         result.upstream,
     )
 

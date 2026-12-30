@@ -113,24 +113,24 @@ function resolvePreview(rawSubmitUrl, appendSubmitPhp) {
   return `${base}/submit.php`
 }
 
-const MAZFU_BASE = 'https://www.mazfu.com/xpay/epay'
-const QR_BASES = [MAZFU_BASE, 'https://api.kpt5.com/xpay/epay']
-
-// 两个渠道共用同一条已适配的 mapi 入口；地址不匹配时不自动切换支付模式。
-function resolveQrUrl(draft) {
-  const submit = draft.submit_url.trim().replace(/\/+$/, '')
-  const query = draft.query_url.trim().replace(/\/+$/, '')
-  for (const base of QR_BASES) {
-    const fullEntry = submit === `${base}/submit.php`
-    if (!fullEntry && !(draft.append_submit_php && (submit === base || submit === `${base}/submit`))) continue
-
-    // 与后端 resolve_query_url 一致：/submit 不能推导出同目录的 api.php。
-    const inferQuery = !query && draft.append_submit_php && (submit === base || fullEntry)
-    if (inferQuery || query === `${base}/api.php` || (base === MAZFU_BASE && query === base)) {
-      return `${base}/mapi.php`
-    }
+// 标准易支付网关通用：任意已配置的 https 提交地址（.../submit.php）+
+// 显式查询地址或自动推导 /api.php 都可使用站内支付，不再限制支付商域名。
+function resolveQrEndpoint(draft) {
+  const submit = resolvePreview(draft.submit_url, Boolean(draft.append_submit_php)).replace(/\/+$/, '')
+  if (!/^https:\/\//i.test(submit) || !submit.toLowerCase().endsWith('/submit.php')) return ''
+  const base = submit.slice(0, -'/submit.php'.length)
+  const rawQuery = (draft.query_url || '').trim()
+  if (rawQuery) {
+    let query
+    try {
+      const parsed = new URL(rawQuery)
+      query = `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '')
+    } catch { return '' }
+    const legacyMazfu = base === 'https://www.mazfu.com/xpay/epay' && query === base
+    if (query !== `${base}/api.php` && !legacyMazfu) return ''
+    return `${base}/mapi.php`
   }
-  return ''
+  return draft.append_submit_php ? `${base}/mapi.php` : ''
 }
 
 function submitPreview(gateway) {
@@ -152,10 +152,6 @@ function checkHttpsUrl(raw, field) {
     return `${field}格式不正确，例如 https://api.example.com/gateway/submit`
   }
   if (!parsed.hostname) return `${field}缺少域名`
-  // 只有域名、没有路径：几乎一定是漏填了支付目录
-  if (!parsed.pathname || parsed.pathname === '/') {
-    return `${field}缺少支付路径，例如 /xpay/epay 或 /gateway/submit`
-  }
   if (parsed.search || parsed.hash) return `${field}不能带查询参数或锚点`
   return ''
 }
@@ -166,7 +162,7 @@ function validateGateway(draft, { requireSecret }) {
   if (requireSecret && !(draft.secret_key || '').trim()) return '请填写商户密钥'
   const channels = channelSettings(draft)
   if (!channels.alipay_enabled && !channels.wxpay_enabled) return '请至少启用一种支付渠道'
-  if ((channels.alipay_mode === 'QR' || channels.wxpay_mode === 'QR') && !resolveQrUrl(draft)) {
+  if ((channels.alipay_mode === 'QR' || channels.wxpay_mode === 'QR') && !resolveQrEndpoint(draft)) {
     return '该配置不支持站内支付，请核对提交和查询地址，或手动选择外部跳转'
   }
 
@@ -505,7 +501,7 @@ onMounted(loadSettings)
                 v-model:wxpay-enabled="drafts[gateway.id].wxpay_enabled"
                 v-model:wxpay-mode="drafts[gateway.id].wxpay_mode"
                 :name="String(gateway.id)"
-                :qr-url="resolveQrUrl(drafts[gateway.id])"
+                :qr-url="resolveQrEndpoint(drafts[gateway.id])"
               />
               <label class="flex min-h-[44px] cursor-pointer items-center gap-2 text-sm text-ink-1 sm:col-span-2">
                 <input v-model="drafts[gateway.id].enabled" type="checkbox" />
@@ -616,7 +612,7 @@ onMounted(loadSettings)
           v-model:wxpay-enabled="newGateway.wxpay_enabled"
           v-model:wxpay-mode="newGateway.wxpay_mode"
           name="new"
-          :qr-url="resolveQrUrl(newGateway)"
+          :qr-url="resolveQrEndpoint(newGateway)"
         />
         <label class="flex min-h-[44px] cursor-pointer items-center gap-2 text-sm text-ink-1 sm:col-span-2">
           <input v-model="newGateway.enabled" type="checkbox" />

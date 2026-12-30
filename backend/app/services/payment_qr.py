@@ -50,8 +50,12 @@ def _parse(data: object, *, merchant: str, number: str, amount: Decimal, method:
         for key in ("pid", "type", "out_trade_no", "trade_no", "money", "qrcode"):
             if key not in data or key not in inner or str(data[key]) == str(inner[key]):
                 continue
-            if key == "money" and epay_service.exact_money(data[key]) == epay_service.exact_money(inner[key]) == amount:
-                continue
+            # 内外层金额必须是同一笔报出的同一个变动后应付金额。
+            if key == "money":
+                left = epay_service.valid_quoted_money(data[key], payable_for=amount)
+                right = epay_service.valid_quoted_money(inner[key], payable_for=amount)
+                if left is not None and left == right:
+                    continue
             return QrResult(error="PAY-011", mismatch="conflict_" + key)
         data = {**data, **inner}
     provider = str(data.get("trade_no") or "").strip()
@@ -60,14 +64,15 @@ def _parse(data: object, *, merchant: str, number: str, amount: Decimal, method:
             return QrResult(error="PAY-011", mismatch=key)
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", provider):
         return QrResult(error="PAY-011", mismatch="trade_no")
-    price = epay_service.exact_money(data.get("money", amount))
-    if price != amount:
-        return QrResult(error="PAY-011", mismatch="money", quoted_amount=price, provider_no=provider)
+    price = epay_service.valid_quoted_money(data.get("money", amount), payable_for=amount)
+    if price is None:
+        raw = epay_service.exact_money(data.get("money", amount))
+        return QrResult(error="PAY-011", mismatch="money", quoted_amount=raw, provider_no=provider)
     # 真实接口可同时返回 qrcode 和 urlscheme；不打开或编码普通网页、第三方图片。
     value = data.get("qrcode")
     if not _direct_qr(value, method):
         return QrResult(provider_no=provider, error="PAY-010")
-    return QrResult(ciphertext=encrypt_text(value), provider_no=provider)
+    return QrResult(ciphertext=encrypt_text(value), provider_no=provider, quoted_amount=price)
 
 
 async def _post(url: str, form: dict[str, str]) -> dict:

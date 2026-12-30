@@ -55,7 +55,8 @@ function keepFocus(event) {
           <button ref="closeButton" type="button" class="btn-ghost -mr-2 min-h-11 min-w-11 !px-2 text-xl" aria-label="关闭收银台" @click="emit('close')">×</button>
         </header>
         <div class="text-center">
-          <div class="text-[34px] font-semibold leading-tight tabular-nums text-ink-1">{{ formatPrice(checkout.amount) }}</div>
+          <div class="text-[34px] font-semibold leading-tight tabular-nums text-ink-1">{{ formatPrice(checkout.payable_amount ?? checkout.amount) }}</div>
+          <p v-if="checkout.payable_amount != null && Number(checkout.payable_amount) !== Number(checkout.amount)" class="mt-0.5 text-xs text-ink-2">充值面额 {{ formatPrice(checkout.amount) }}，支付平台浮动后实付</p>
           <p v-if="!timing.expired" class="mt-1 text-sm text-ink-2">支付入口剩余 <strong class="tabular-nums text-primary">{{ timing.countdown }}</strong></p>
           <p v-if="timing.expired" class="message-warning my-4">本次支付入口已过期，请勿再扫码。已付款仍可核对到账。</p>
           <p v-else-if="brokenImage" class="message-warning my-4">二维码加载失败，请关闭后从充值记录重新打开。</p>

@@ -116,7 +116,7 @@ async def test_reopen_after_mode_change_preserves_qr_and_credits_once(
     ({"qrcode": "https://qr.alipay.com.invalid/a"}, {}, "PAY-010"),
     ({"data": {"code": -1}}, {}, "PAY-009"),
     ({"data": {"trade_no": "overridden"}}, {}, "PAY-011"),
-    ({"money": "20.00"}, {}, "PAY-011"), ({"pid": "wrong"}, {}, "PAY-011"),
+    ({"money": "9.99"}, {}, "PAY-011"), ({"pid": "wrong"}, {}, "PAY-011"),
     ({}, {"trade_no": "different"}, "PAY-005"), ({}, {"money": "0.00"}, "PAY-005"),
     ({}, {"pid": "other"}, "PAY-005"), ({}, {"type": "wxpay"}, "PAY-005"),
 ])

@@ -397,23 +397,37 @@ async def handle_notify(
         )
         return False
 
-    # 金额校验：上游回传金额必须与订单金额一致，防止金额被篡改
+    # 金额校验：回调金额须等于订单的实际应付金额。
+    # 码支付浮动报价已经写入 payable_amount/尝试的 qr_quoted_amount；旧外跳单仍按 amount。
     notified_money = _notify_amount(params)
     if notified_money is None:
         logger.warning(
             "Recharge notify has invalid money: %s", params.get("money") or params.get("amount")
         )
         return False
-
-    if notified_money != Decimal(str(existing.amount)).quantize(
-        _CENT, rounding=ROUND_HALF_UP
-    ):
-        logger.error(
-            "Recharge notify amount mismatch for %s: notified=%s expected=%s",
-            trade_no,
-            notified_money,
-            existing.amount,
-        )
+    # 码支付个人收款用小幅浮动金额区分付款人：
+    # - 已记录应付报价（取码/查单拿到）时，回调金额必须等于该报价；
+    # - 尚未拿到报价的早到回调，首次实付金额需 >= 下单金额，并作为该笔实付金额；
+    # - 已成功订单的重复回调必须与原实付金额一致。
+    base_amount = Decimal(str(existing.amount)).quantize(_CENT, rounding=ROUND_HALF_UP)
+    if notified_money < base_amount:
+        logger.error("Recharge notify amount below order for %s: notified=%s expected>=%s", trade_no, notified_money, base_amount)
+        return False
+    recorded = existing.payable_amount
+    if recorded is None:
+        recorded = getattr(attempt, "qr_quoted_amount", None)
+    if existing.status == RechargeStatus.PENDING and recorded is None:
+        existing.payable_amount = notified_money
+        if attempt is not None:
+            attempt.qr_quoted_amount = notified_money
+        expected = notified_money
+    else:
+        expected = Decimal(str(recorded if recorded is not None else existing.amount)).quantize(_CENT, rounding=ROUND_HALF_UP)
+        if existing.payable_amount is None:
+            # 报价来自尝试记录（旧数据）时也写回订单，否则钱包会按面额入账。
+            existing.payable_amount = expected
+    if notified_money != expected:
+        logger.error("Recharge notify amount conflict for %s: notified=%s expected=%s", trade_no, notified_money, expected)
         return False
 
     wallet_service = get_wallet_service(db)
@@ -521,7 +535,7 @@ async def _recharge_stats(db: AsyncSession) -> dict:
         select(
             RechargeOrder.status,
             func.count(RechargeOrder.id),
-            func.coalesce(func.sum(RechargeOrder.amount), 0),
+            func.coalesce(func.sum(func.coalesce(RechargeOrder.payable_amount, RechargeOrder.amount)), 0),
         ).group_by(RechargeOrder.status)
     )
     counts = {"PENDING": 0, "SUCCESS": 0, "CLOSED": 0, "FAILED": 0}
@@ -594,7 +608,7 @@ async def admin_update_status(
         )
 
     current = order.status
-    amount = Decimal(str(order.amount)).quantize(_CENT, rounding=ROUND_HALF_UP)
+    amount = Decimal(str(order.effective_amount)).quantize(_CENT, rounding=ROUND_HALF_UP)
     wallet_service = get_wallet_service(db)
     delta = Decimal("0.00")
     note = (reason or "").strip() or None

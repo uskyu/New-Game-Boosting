@@ -53,6 +53,8 @@ async def test_wxpay_old_client_and_cross_method_replay(client, merchant, admin_
     legacy = await client.post(BASE, headers=me, json={"payment_method": "wxpay", "amount": 10})
     assert legacy.status_code == 409 and merchant["count"] == 0
     assert (await client.get(BASE + "/mine", headers=me)).json()["total"] == 0
+    merchant["response"] = {"money": "10.02"}
+    merchant["lookup"] = {"money": "10.02"}
     data = (await buy(client, registered_user, "wxpay")).json()
     no = data["trade_no"]
     assert (await _modes(client, merchant, admin_user, wxpay_mode="REDIRECT")).status_code == 200
@@ -62,11 +64,11 @@ async def test_wxpay_old_client_and_cross_method_replay(client, merchant, admin_
     assert reopened["qr_image"] == data["qr_image"] and merchant["count"] == 1
     form = _notify_params(no, "10.00", epay_trade_no="mockup")
     assert (await client.post(NOTIFY_PATH, data=form)).text == "fail"
-    for price, expected in (("9.999", "fail"), ("10.02", "fail"), ("10", "success"), ("10.00", "success")):
+    for price, expected in (("9.999", "fail"), ("10.02", "success"), ("10.02", "success"), ("10.00", "fail")):
         assert (await client.post(NOTIFY_PATH, data=_wechat_notify(no, price))).text == expected
     other = (await buy(client, registered_user)).json()["trade_no"]
     assert (await client.post(NOTIFY_PATH, data=_notify_params(other, "10", epay_trade_no="mockup"))).text == "fail"
-    assert Decimal((await client.get("/wallet", headers=me)).json()["available_balance"]) == 10
+    assert Decimal((await client.get("/wallet", headers=me)).json()["available_balance"]) == Decimal("10.02")
     assert await db_session.scalar(select(func.count(RechargeAttempt.receipt_key))) == 1
 
 
@@ -81,52 +83,96 @@ def test_wechat_direct_code_only(uri, allowed):
         assert not payment_qr._direct_qr(uri, "alipay")
 
 
-async def test_quoted_price_mismatch_persists_and_never_reissues(client, merchant, admin_user, registered_user):
+async def test_quoted_price_float_is_accepted_and_credited_at_paid_amount(
+    client, merchant, admin_user, registered_user, db_session,
+):
     me = auth_header(registered_user)
-    merchant["response"] = {"money": "10.02"}
-    merchant["lookup"] = {"money": "10.02"}
+    merchant["response"] = {"money": "10.01"}
+    merchant["lookup"] = {"money": "10.01"}
     result = (await buy(client, registered_user)).json()
-    assert result["code"] == "PAY-011" and "10.02" in result["message"] and not result["qr_image"]
-    url = BASE + "/" + result["trade_no"]
-    for action in ("/check", "/resume"):
-        blocked = (await client.post(url + action, headers=me)).json()
-        assert not blocked["can_pay"] and "10.02" in blocked["message"] and not blocked["qr_image"]
-    assert merchant["count"] == 1
+    assert result["checkout_mode"] == "QR" and result["qr_image"] and result["status"] == "PENDING"
+    assert Decimal(str(result["payable_amount"])) == Decimal("10.01")
+    trade = result["trade_no"]
+    url = BASE + "/" + trade
+    reopened = (await client.post(url + "/resume", headers=me)).json()
+    assert reopened["qr_image"] == result["qr_image"] and Decimal(str(reopened["payable_amount"])) == Decimal("10.01")
     mine = (await client.get(BASE + "/mine", headers=me)).json()["items"][0]
-    assert "10.02" in mine["checkout_warning"] and "qr_mismatch" not in mine and not mine["can_pay"]
-    rows = (await client.get("/admin/payment/recharges", headers=auth_header(admin_user))).json()["items"]
-    attempt = rows[0]["attempts"][0]
-    assert attempt["qr_mismatch"] == "money" and Decimal(attempt["qr_quoted_amount"]) == Decimal("10.02")
-    assert "qr_ciphertext" not in attempt and not attempt["paid_at"]
-    merchant["lookup"] = {"money": "9.999", "status": 1}
-    assert (await client.post(url + "/check", headers=me)).json()["status"] == "PENDING"
+    assert not mine.get("checkout_warning") and Decimal(str(mine["payable_amount"])) == Decimal("10.01") and mine["can_pay"]
+    merchant["lookup"] = {"money": "10.01", "status": 1}
+    assert (await client.post(url + "/check", headers=me)).json()["status"] == "SUCCESS"
+    assert Decimal((await client.get("/wallet", headers=me)).json()["available_balance"]) == Decimal("10.01")
+    row = await db_session.scalar(select(WalletTransaction).where(WalletTransaction.recharge_order_id == mine["id"]))
+    assert Decimal(str(row.amount)) == Decimal("10.01")
+
+
+async def test_quoted_price_below_order_or_conflicting_callback_is_rejected(
+    client, merchant, registered_user, db_session,
+):
+    me = auth_header(registered_user)
+    merchant["response"] = {"money": "9.99"}
+    low = (await buy(client, registered_user)).json()
+    assert low["code"] == "PAY-011" and not low["qr_image"]
     assert Decimal((await client.get("/wallet", headers=me)).json()["available_balance"]) == 0
 
+    merchant["response"] = {"money": "10.03"}
+    merchant["lookup"] = {"money": "10.03"}
+    ok = (await buy(client, registered_user)).json()
+    assert ok["qr_image"] and Decimal(str(ok["payable_amount"])) == Decimal("10.03")
+    no = ok["trade_no"]
+    assert (await client.post(NOTIFY_PATH, data=_notify_params(no, "10.02", epay_trade_no="mockup"))).text == "fail"
+    assert (await client.post(NOTIFY_PATH, data=_notify_params(no, "10.03", epay_trade_no="mockup"))).text == "success"
+    assert Decimal((await client.get("/wallet", headers=me)).json()["available_balance"]) == Decimal("10.03")
+    assert await db_session.scalar(select(func.count(WalletTransaction.id)).where(WalletTransaction.recharge_order_id.is_not(None))) == 1
 
-async def test_older_mismatch_still_blocks_latest_attempt(client, merchant, registered_user, monkeypatch):
-    merchant["response"] = {"qrcode": None}
-    first = (await buy(client, registered_user)).json()
-    merchant["response"] = {}
-    monkeypatch.setattr(recharge_checkout, "RETRY_INTERVAL", timedelta(0))
-    original = queries._fetch_upstream
-    problem = False
 
-    async def lookup(url, fields):
-        if fields["out_trade_no"] == first["trade_no"]:
-            if problem:
-                row, _ = await original(url, fields)
-                return {**row, "money": "10.02"}, ""
-            return {"code": 0, "msg": "没有找到订单信息"}, ""
-        return await original(url, fields)
+async def test_confirmed_float_conflict_blocks_and_recovers_when_quote_matches_again(
+    client, merchant, registered_user, db_session,
+):
+    me = auth_header(registered_user)
+    order = {"amount": 10}
+    merchant["response"] = {"money": "10.01"}
+    merchant["lookup"] = {"money": "10.01"}
+    created = (await buy(client, registered_user)).json()
+    assert created["qr_image"] and Decimal(str(created["payable_amount"])) == Decimal("10.01")
+    trade = created["trade_no"]
+    url = BASE + "/" + trade
 
-    monkeypatch.setattr(queries, "_fetch_upstream", lookup)
-    me = {**auth_header(registered_user), "Origin": "https://test"}
-    url = f"{BASE}/{first['trade_no']}/resume"
-    assert (await client.post(url, headers=me)).json()["qr_image"]
-    for problem in (True, False):
-        denied = (await client.post(url, headers=me)).json()
-        assert denied["checkout_blocked"] and not denied["qr_image"] and "10.02" in denied["message"]
-    assert merchant["count"] == 2
+    merchant["lookup"] = {"money": "10.02"}
+    conflict = (await client.post(url + "/check", headers=me)).json()
+    assert conflict["can_pay"] is False and conflict["checkout_blocked"] is True
+    assert "10.01" in conflict["message"] and "10.02" in conflict["message"]
+    assert (await client.post(NOTIFY_PATH, data=_notify_params(trade, "10.02", epay_trade_no="mockup"))).text == "fail"
+    assert Decimal((await client.get("/wallet", headers=me)).json()["available_balance"]) == 0
+
+    merchant["lookup"] = {"money": "10.01"}
+    recovered = (await client.post(url + "/resume", headers=me)).json()
+    assert recovered["qr_image"] == created["qr_image"] and recovered["can_pay"] is True
+    assert Decimal(str(recovered["payable_amount"])) == Decimal("10.01")
+    merchant["lookup"] = {"money": "10.01", "status": 1}
+    assert (await client.post(url + "/check", headers=me)).json()["status"] == "SUCCESS"
+    assert Decimal((await client.get("/wallet", headers=me)).json()["available_balance"]) == Decimal("10.01")
+    assert await db_session.scalar(select(func.count(WalletTransaction.id)).where(
+        WalletTransaction.recharge_order_id.is_not(None))) == 1
+
+
+async def test_legacy_attempt_quote_drives_callback_credit(
+    client, merchant, registered_user, db_session,
+):
+    from app.models.recharge import RechargeOrder
+    me = auth_header(registered_user)
+    merchant["response"] = {"money": "10.03"}
+    merchant["lookup"] = {"money": "10.03"}
+    created = (await buy(client, registered_user)).json()
+    assert created["qr_image"]
+    trade = created["trade_no"]
+    await db_session.execute(update(RechargeOrder).where(RechargeOrder.trade_no == trade).values(
+        payable_amount=None))
+    await db_session.commit()
+    assert (await client.post(NOTIFY_PATH, data=_notify_params(trade, "10.03", epay_trade_no="mockup"))).text == "success"
+    assert Decimal((await client.get("/wallet", headers=me)).json()["available_balance"]) == Decimal("10.03")
+    row = await db_session.scalar(select(WalletTransaction).where(
+        WalletTransaction.recharge_order_id.is_not(None)))
+    assert Decimal(str(row.amount)) == Decimal("10.03")
 
 
 async def test_historical_wxpay_receipt_cannot_be_reused(client, merchant, registered_user, db_session):
@@ -139,3 +185,25 @@ async def test_historical_wxpay_receipt_cannot_be_reused(client, merchant, regis
     assert (await client.post(NOTIFY_PATH, data=_notify_params(other, "10", epay_trade_no="mockup"))).text == "fail"
     assert await db_session.scalar(select(func.count(WalletTransaction.id)).where(
         WalletTransaction.recharge_order_id.is_not(None))) == 1
+
+async def test_early_callback_with_float_before_code_response_credits_paid_amount(client, merchant, registered_user, db_session, monkeypatch):
+    original = merchant  # fixture's _post post response; wrap via payment_qr._post
+    from app.services import payment_qr
+    original_post = payment_qr._post
+
+    async def callback_first(url, form):
+        from tests.test_recharge import _notify_params
+        amount = '10.02'
+        payload = _notify_params(form['out_trade_no'], amount, epay_trade_no='mockup')
+        assert (await client.post(NOTIFY_PATH, data=payload)).text == 'success'
+        result = await original_post(url, form)
+        result['money'] = amount
+        return result
+
+    monkeypatch.setattr(payment_qr, '_post', callback_first)
+    me = auth_header(registered_user)
+    result = (await buy(client, registered_user)).json()
+    assert result['status'] == 'SUCCESS' and not result['qr_image']
+    assert Decimal((await client.get('/wallet', headers=me)).json()['available_balance']) == Decimal('10.02')
+    row = await db_session.scalar(select(WalletTransaction).where(WalletTransaction.recharge_order_id.is_not(None)))
+    assert Decimal(str(row.amount)) == Decimal('10.02')

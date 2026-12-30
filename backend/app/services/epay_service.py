@@ -142,6 +142,18 @@ def exact_money(value: object) -> Decimal | None:
     return Decimal(str(value))
 
 
+def valid_quoted_money(value: object, *, payable_for: Decimal) -> Decimal | None:
+    """码支付按浮动金额区分付款人；报价是实际应付金额，高出的金额就是这笔的入账金额。
+
+    只要求是合法的两位小数且不低于用户发起充值的金额，不用固定金额或硬编码上限拦截。
+    """
+    price = exact_money(value)
+    base = exact_money(payable_for)
+    if price is None or base is None or base < 0 or price < base:
+        return None
+    return price
+
+
 def parse_money(value: str | Decimal | None) -> Decimal | None:
     """把金额解析为 Decimal（两位小数，四舍五入）；无法解析时返回 None。
 

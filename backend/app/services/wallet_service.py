@@ -633,7 +633,7 @@ class WalletService:
             async with self._db.begin_nested():
                 await self.credit(
                     wallet,
-                    amount=_to_decimal(order.amount),
+                    amount=_to_decimal(order.effective_amount),
                     tx_type=WalletTransactionType.RECHARGE,
                     recharge_order_id=order.id,
                     remark=f"充值订单 {order.trade_no}",
@@ -650,7 +650,7 @@ class WalletService:
             "Recharge %s completed: user=%s amount=%s",
             order.trade_no,
             order.user_id,
-            order.amount,
+            order.effective_amount,
         )
         return order
 
@@ -678,7 +678,7 @@ class WalletService:
         Raises:
             HTTPException: 可用余额不足时 400。
         """
-        amount = _to_decimal(order.amount).quantize(_CENT, rounding=ROUND_HALF_UP)
+        amount = _to_decimal(order.effective_amount).quantize(_CENT, rounding=ROUND_HALF_UP)
         if amount <= _ZERO:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,

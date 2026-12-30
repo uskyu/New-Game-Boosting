@@ -64,14 +64,37 @@ async def test_epay_gateway_gets_submit_php_and_query_url(
     assert created["supports_query"] is True
 
 
-async def test_domain_only_address_is_rejected(client: AsyncClient, admin_user: dict):
+async def test_domain_only_address_is_accepted_for_third_party_gateway(
+    client: AsyncClient, admin_user: dict
+):
     resp = await client.post(
         "/admin/payment/gateways",
-        json=_payload(submit_url="https://api.example.com", append_submit_php=False),
+        json=_payload(
+            name="第三方易支付",
+            submit_url="https://pay.third.example/",
+            append_submit_php=True,
+        ),
         headers=auth_header(admin_user),
     )
-    assert resp.status_code == 400
-    assert "缺少支付路径" in resp.json()["detail"]
+    assert resp.status_code == 201, resp.text
+    data = resp.json()
+    assert data["resolved_submit_url"] == "https://pay.third.example/submit.php"
+    assert data["supports_query"] is True
+
+
+async def test_arbitrary_epay_gateway_can_enable_qr(client: AsyncClient, admin_user: dict):
+    resp = await client.post(
+        "/admin/payment/gateways",
+        json=_payload(
+            name="另一家易支付",
+            submit_url="https://pay.other.example/custom/",
+            append_submit_php=True,
+            alipay_mode="QR",
+        ),
+        headers=auth_header(admin_user),
+    )
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["alipay_mode"] == "QR"
 
 
 async def test_switching_active_gateway(client: AsyncClient, admin_user: dict):

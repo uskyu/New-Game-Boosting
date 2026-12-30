@@ -79,18 +79,16 @@ def test_full_endpoint_mode_strips_trailing_slash():
 
 
 @pytest.mark.parametrize(
-    "raw,append",
+    "raw,append,expected",
     [
-        ("https://pay.example.com", True),
-        ("https://pay.example.com/", True),
-        ("https://pay.example.com", False),
+        ("https://pay.example.com", True, "https://pay.example.com/submit.php"),
+        ("https://pay.example.com/", True, "https://pay.example.com/submit.php"),
+        ("https://pay.example.com", False, "https://pay.example.com"),
     ],
 )
-def test_domain_only_is_rejected(raw: str, append: bool):
-    """只填域名必须报错：根路径下可能有另一个商户入口，静默走错更危险。"""
-    with pytest.raises(pg.GatewayAddressError) as exc:
-        pg.normalize_submit_url(raw, append_submit_php=append)
-    assert "缺少支付路径" in str(exc.value)
+def test_domain_only_is_supported_for_third_party_gateways(raw: str, append: bool, expected: str):
+    """部分第三方只提供域名；按标准提交入口补全，不因缺少路径拒绝。"""
+    assert pg.normalize_submit_url(raw, append_submit_php=append) == expected
 
 
 @pytest.mark.parametrize(
@@ -198,3 +196,25 @@ def test_notify_amount_handles_yuan_and_cents():
     # 立收通原生按分返回
     assert recharge_service._notify_amount({"amount": "1234"}) == Decimal("12.34")
     assert recharge_service._notify_amount({}) is None
+
+
+def test_any_standard_epay_for_third_party_gateway():
+    gateway = _gateway(
+        submit_url="https://pay.other.test/custom/",
+        append_submit_php=True,
+    )
+    assert pg.resolve_submit_url(gateway) == "https://pay.other.test/custom/submit.php"
+    assert pg.resolve_query_url(gateway) == "https://pay.other.test/custom/api.php"
+    assert pg.qr_receipt_scope(gateway) == "https://pay.other.test/custom"
+    assert pg.resolve_mapi_url(gateway) == "https://pay.other.test/custom/mapi.php"
+
+
+def test_qr_scope_rejects_cross_gateway_query():
+    gateway = _gateway(
+        submit_url="https://pay.other.test/custom/",
+        append_submit_php=True,
+        query_url="https://different.test/custom/api.php",
+    )
+    assert pg.qr_receipt_scope(gateway) is None
+    with pytest.raises(pg.GatewayAddressError):
+        pg.resolve_mapi_url(gateway)

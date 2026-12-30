@@ -2,7 +2,7 @@
 
 每个网关一行，管理员自行增删改，并指定「当前启用」的一家。这里集中处理：
 
-- 提交地址的校验与规范化（是否自动补 ``/submit.php``、只填域名要报错）；
+- 提交地址的校验与规范化（支持只填域名，按标准易支付路径补全）；
 - 订单查询地址的推导（只有易支付标准布局才敢自动推导 ``/api.php``）；
 - 当前启用网关的唯一性（同一事务内先全部置否，再置是）。
 
@@ -39,7 +39,6 @@ SUBMIT_SCRIPT = "submit.php"
 QUERY_SCRIPT = "api.php"
 MAZFU_BASE = "https://www.mazfu.com/xpay/epay"
 MAZFU_QUERY = f"{MAZFU_BASE}/{QUERY_SCRIPT}"
-_QR_BASES = (MAZFU_BASE, "https://api.kpt5.com/xpay/epay")
 
 
 class GatewayAddressError(ValueError):
@@ -62,14 +61,8 @@ def _parse_https_url(raw: str, *, field: str) -> urlparse:
     if parsed.username or parsed.password:
         raise GatewayAddressError(f"{field}不能包含账号密码")
 
-    # 只有域名、没有路径：几乎一定是漏填了支付目录，直接拒绝。
-    # 有些站点根目录下恰好也有 /submit.php，填错不会 404，而是打到别的应用，
-    # 所以这里必须拦住，不能靠「跑一次看看」。
-    if parsed.path in ("", "/"):
-        raise GatewayAddressError(
-            f"{field}缺少支付路径，例如 https://pay.example.com/xpay/epay "
-            "或 https://api.example.com/gateway/submit"
-        )
+    # 允许只填域名。部分支付商要求后台只填 https://pay.example.com/，
+    # 由本站按标准易支付布局补全 submit.php / api.php / mapi.php。
     return parsed
 
 
@@ -79,6 +72,7 @@ def normalize_submit_url(raw: str, *, append_submit_php: bool) -> str:
     勾选 ``append_submit_php`` 时按基地址理解：已带 ``.php`` 原样保留，
     以 ``/submit`` 结尾的补 ``.php``，其余补 ``/submit.php``；
     不勾选时按完整入口原样使用（去掉尾部斜杠）。
+    允许只填域名，例如 ``https://pay.example.com/``。
     """
     parsed = _parse_https_url(raw, field="提交地址")
     base = f"https://{parsed.netloc}{parsed.path}"
@@ -96,9 +90,18 @@ def normalize_submit_url(raw: str, *, append_submit_php: bool) -> str:
 
 
 def normalize_query_url(raw: str) -> str:
-    """规范化订单查询地址（同样是完整 https 地址）。"""
+    """规范化订单查询地址（同样是完整 https 地址，允许只填域名）。"""
     parsed = _parse_https_url(raw, field="查询地址")
     return f"https://{parsed.netloc}{parsed.path}".rstrip("/")
+
+
+def _submit_directory(gateway: PaymentGateway) -> str | None:
+    """标准易支付提交入口所在目录，例如 .../xpay/epay/submit.php -> .../xpay/epay。"""
+    submit = resolve_submit_url(gateway)
+    suffix = f"/{SUBMIT_SCRIPT}"
+    if submit.lower().endswith(suffix):
+        return submit[: -len(suffix)]
+    return None
 
 
 def resolve_submit_url(gateway: PaymentGateway) -> str:
@@ -117,19 +120,17 @@ def resolve_query_url(gateway: PaymentGateway) -> str | None:
     """
     if (gateway.query_url or "").strip():
         query = normalize_query_url(gateway.query_url or "")
-        # 仅修正已核实的码支付目录误填，不推测其他商户的自定义接口。
+        # 只修正已核实的码支付目录误填，其他显式查询地址原样使用。
         if query == MAZFU_BASE and resolve_submit_url(gateway) == f"{MAZFU_BASE}/{SUBMIT_SCRIPT}":
             return MAZFU_QUERY
         return query
     if not gateway.append_submit_php:
         return None
-    parsed = urlparse((gateway.submit_url or "").strip())
-    if not parsed.netloc:
+    try:
+        submit_dir = _submit_directory(gateway)
+    except GatewayAddressError:
         return None
-    base = f"https://{parsed.netloc}{parsed.path}".rstrip("/")
-    if base.lower().endswith(".php"):
-        base = base[: -len("/submit.php")] if base.lower().endswith("/submit.php") else base
-    return f"{base}/{QUERY_SCRIPT}"
+    return f"{submit_dir}/{QUERY_SCRIPT}" if submit_dir else None
 
 
 # ---------------------------------------------------------------------------
@@ -138,19 +139,25 @@ def resolve_query_url(gateway: PaymentGateway) -> str | None:
 
 
 def qr_receipt_scope(gateway: PaymentGateway) -> str | None:
+    """返回标准易支付提交目录；不限定支付商域名，但提交、查询须属于同一通道。"""
     try:
-        submit = resolve_submit_url(gateway)
+        base = _submit_directory(gateway)
+        if not base:
+            return None
+        query = resolve_query_url(gateway)
+        if query != f"{base}/{QUERY_SCRIPT}":
+            return None
+        return base
     except GatewayAddressError:
         return None
-    return next((base for base in _QR_BASES if submit == f"{base}/{SUBMIT_SCRIPT}"), None)
 
 
 def resolve_mapi_url(gateway: PaymentGateway) -> str:
-    """只把签名请求发往已核实的同一服务商；不接受任意远程 URL。"""
+    """从后台配置的提交/查询地址推导同一通道的 mapi.php 入口。"""
     base = qr_receipt_scope(gateway)
-    if base and resolve_query_url(gateway) == f"{base}/{QUERY_SCRIPT}":
+    if base:
         return f"{base}/mapi.php"
-    raise GatewayAddressError("站内二维码仅支持已适配的易支付网关，提交和查单地址须属于同一通道")
+    raise GatewayAddressError("站内支付需要标准易支付提交地址（.../submit.php），并配置可用查询地址或自动推导 /api.php")
 
 
 def validate_checkout_modes(gateway: PaymentGateway) -> None:

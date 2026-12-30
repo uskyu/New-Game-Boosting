@@ -62,7 +62,7 @@ const hasQr = computed(() => channels.some(channel => channel.enabled && channel
     <div :id="`payment-hint-${name}`" class="mt-2 text-xs leading-5 text-ink-2">
       <p v-if="!alipayEnabled && !wxpayEnabled" role="alert" class="text-danger">请至少启用一种支付渠道。</p>
       <p v-else-if="!qrUrl" role="status" :class="{ 'text-danger': hasQr }">
-        站内支付仅支持已适配的易支付网关，提交和查询地址须属于同一通道。<template v-if="hasQr">请核对地址或手动选择外部跳转。</template>
+        站内支付支持标准易支付网关，提交和查询地址须属于同一通道。<template v-if="hasQr">请核对地址或手动选择外部跳转。</template>
       </p>
       <template v-else>
         <p>仅对新订单生效。取码失败不会自动跳转。</p>

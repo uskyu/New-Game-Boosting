@@ -211,8 +211,10 @@ const isAdmin = computed(() => authStore.isAdmin)
 const user = computed(() => authStore.user)
 const roleMeta = computed(() => getUserRoleMeta(isAdmin.value ? 'ADMIN' : 'BOOSTER'))
 const unreadTotal = computed(() => Number(chatStore.unreadTotal || 0))
-const notifUnread = computed(() => Number(notificationsStore.unreadCount || 0))
-const messageBadge = computed(() => unreadTotal.value)
+// 普通通知仍只在消息中心内显示未读；「重要通知」（新售后待处理）必须挂到
+// 导航角标，否则用户不进消息页就看不到需要处理的提醒。
+const importantUnread = computed(() => Number(notificationsStore.importantCount || 0))
+const messageBadge = computed(() => unreadTotal.value + importantUnread.value)
 const avatarText = computed(() => user.value?.username?.slice(0, 1)?.toUpperCase() || '我')
 
 // 顶栏用户菜单：把「角色徽标 / 用户名 / 设置 / 退出」四块收进一个下拉，

@@ -181,7 +181,7 @@ async function submitDecision() {
     type: 'success',
     text:
       state.target === 'SUCCESS'
-        ? `已改为成功：${userName(state.item)} 到账 ${formatPrice(state.item.amount)}`
+        ? `已改为成功：${userName(state.item)} 到账 ${formatPrice(state.item.payable_amount ?? state.item.amount)}`
         : `已改为失败：${state.item.trade_no}`,
   }
   decision.value = null
@@ -318,7 +318,7 @@ onMounted(() => {
                 <p class="text-sm text-ink-1">{{ userName(item) }}</p>
                 <p v-if="item.user" class="mt-0.5 text-[11px] text-ink-3">#{{ item.user.id }} · {{ item.user.email }}</p>
               </td>
-              <td class="text-right font-semibold tabular-nums text-price">{{ formatPrice(item.amount) }}</td>
+              <td class="text-right font-semibold tabular-nums text-price">{{ formatPrice(item.payable_amount ?? item.amount) }}<span v-if="item.payable_amount != null && Number(item.payable_amount) !== Number(item.amount)" class="block text-[11px] font-normal text-ink-2">面额 {{ formatPrice(item.amount) }}</span></td>
               <td class="text-sm text-ink-2">
                 <p>{{ item.gateway_name || '—' }}</p>
                 <p class="text-xs">{{ methodLabel(item.payment_method) }}</p>
@@ -388,7 +388,7 @@ onMounted(() => {
               <p class="truncate text-sm font-semibold text-ink-1">{{ userName(item) }}</p>
               <p class="mt-0.5 truncate font-mono text-[11px] text-ink-3">{{ item.trade_no }}</p>
             </div>
-            <p class="shrink-0 text-lg font-semibold tabular-nums text-price">{{ formatPrice(item.amount) }}</p>
+            <p class="shrink-0 text-lg font-semibold tabular-nums text-price">{{ formatPrice(item.payable_amount ?? item.amount) }}<span v-if="item.payable_amount != null && Number(item.payable_amount) !== Number(item.amount)" class="ml-1 text-xs font-normal text-ink-2">面额 {{ formatPrice(item.amount) }}</span></p>
           </div>
           <div class="mt-2 flex flex-wrap items-center gap-1.5">
             <span :class="['tag', statusMeta(item.status).tagClass]">{{ statusMeta(item.status).label }}</span>
@@ -470,7 +470,7 @@ onMounted(() => {
         <div class="mt-4 rounded-tile border border-line-1 bg-surface-2 p-3">
           <p class="text-sm font-medium text-ink-1">{{ decision.impact }}</p>
           <p class="mt-1 text-xs text-ink-2">
-            用户 {{ userName(decision.item) }} · 金额 {{ formatPrice(decision.item.amount) }}
+            用户 {{ userName(decision.item) }} · 金额 {{ formatPrice(decision.item.payable_amount ?? decision.item.amount) }}
           </p>
         </div>
 

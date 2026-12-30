@@ -103,7 +103,9 @@ export function createRechargeFlow({ store, userId, onCreated, refresh, onPaid }
     }
     // 只存在本页内存；不进入钱包 store、浏览器缓存或页面地址。
     qr.value = {
-      trade_no: order.trade_no, status: 'PENDING', amount: order.amount, payment_method: order.payment_method,
+      trade_no: order.trade_no, status: 'PENDING', amount: order.amount,
+      payable_amount: data.payable_amount ?? order.payable_amount ?? null,
+      payment_method: order.payment_method,
       expires_at: data.expires_at, image: data.qr_image, checking: false,
       warning: false, note: '', suspended: false,
     }
@@ -321,7 +323,8 @@ export function createRechargeFlow({ store, userId, onCreated, refresh, onPaid }
       return warn(null, 'PAY-002', '未收到充值订单号，请先核对充值记录，不要重复付款。')
     }
     const order = {
-      trade_no: data.trade_no, amount: data.amount ?? amount, payment_method: method,
+      trade_no: data.trade_no, amount: data.amount ?? amount,
+      payable_amount: data.payable_amount ?? null, payment_method: method,
       status: data.status || 'PENDING', expires_at: data.expires_at, can_pay: data.can_pay !== false,
       ...(data.checkout_mode === 'QR' ? { checkout_mode: 'QR' } : {}),
     }

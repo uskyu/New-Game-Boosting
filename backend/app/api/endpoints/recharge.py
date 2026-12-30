@@ -92,6 +92,7 @@ async def create_recharge(
         status=order.status,
         message="正在打开收银台",
         can_pay=True,
+        payable_amount=order.payable_amount,
         expires_at=order.expires_at,
         attempt_id=first.attempt_id,
         pay_url=pay_url,

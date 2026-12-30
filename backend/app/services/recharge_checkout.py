@@ -96,7 +96,17 @@ def issue_attempt(
 
 def blocked_attempt(order: RechargeOrder) -> RechargeAttempt | None:
     # 多次送单中只要还有未核清的异常，就不能重新展示后续付款码。
-    return next((a for a in reversed(order.attempts) if a.last_error == "PAY-011" or a.qr_mismatch), None)
+    # 码支付已确认的浮动报价不是异常；金额冲突、旧异常和未下发二维码的失败
+    # 尝试仍须拦截，避免在金额未核清时继续展示付款码。
+    for attempt in reversed(order.attempts):
+        if (attempt.qr_mismatch == "money" and attempt.qr_state == "READY"
+                and attempt.qr_quoted_amount is not None and order.payable_amount is not None
+                and attempt.qr_quoted_amount >= order.amount
+                and attempt.qr_quoted_amount == order.payable_amount):
+            continue
+        if attempt.last_error == "PAY-011" or attempt.qr_mismatch:
+            return attempt
+    return None
 
 
 def require_qr_client(request: Request, method: str) -> None:
@@ -154,6 +164,7 @@ def _reply(order: RechargeOrder, message: str, code: str | None = None, **kwargs
     return RechargeActionResponse(
         trade_no=order.trade_no, status=order.status, expires_at=order.expires_at,
         checkout_mode="QR" if order.attempts and order.attempts[0].qr_state else "REDIRECT",
+        payable_amount=order.payable_amount,
         message=message, code=code, **kwargs,
     )
 
@@ -174,6 +185,9 @@ QR_ERRORS = {
 def mismatch_message(order: RechargeOrder, attempt: RechargeAttempt) -> str:
     if attempt.qr_mismatch == "money":
         price = attempt.qr_quoted_amount
+        if order.payable_amount is not None and price is not None and price != order.payable_amount:
+            return (f"充值面额 ¥{order.amount:.2f}，已确认应付 ¥{order.payable_amount:.2f}，"
+                    f"支付平台返回 ¥{price:.2f}。金额不一致，已暂停付款。请联系管理员核对，勿重复支付。")
         if price is not None and price != order.amount:
             return (f"充值金额 ¥{order.amount:.2f}，支付平台返回 ¥{price:.2f}。"
                     "金额不一致，已暂停付款。请联系管理员核对，勿重复支付。")
@@ -201,6 +215,10 @@ async def issue_qr(db: AsyncSession, order: RechargeOrder, request: Request) -> 
                 current.needs_review = True
                 current.last_error, current.error_at = "PAY-011", now_utc()
                 current.qr_mismatch = "trade_no"
+            if result.quoted_amount is not None and current.qr_quoted_amount is None:
+                current.qr_quoted_amount = result.quoted_amount
+                if order.payable_amount is None:
+                    order.payable_amount = result.quoted_amount
             current.qr_state = "PAID"
         return _finished(order)
     if current.trade_no != number or current.qr_state != "ISSUING":
@@ -212,6 +230,18 @@ async def issue_qr(db: AsyncSession, order: RechargeOrder, request: Request) -> 
         current.qr_mismatch, current.qr_quoted_amount = result.mismatch, result.quoted_amount
         message = mismatch_message(order, current) if result.error == "PAY-011" else QR_ERRORS[result.error]
         return _reply(order, message, result.error, can_pay=result.error == "PAY-009")
+    if result.quoted_amount is not None:
+        if order.payable_amount is not None and result.quoted_amount != order.payable_amount:
+            current.qr_state = "FAILED"
+            current.last_error, current.error_at = "PAY-011", now_utc()
+            current.qr_mismatch, current.qr_quoted_amount = "money", result.quoted_amount
+            return _reply(order, mismatch_message(order, current), "PAY-011", checkout_blocked=True)
+        # 码支付浮动金额就是该笔实际应付金额，后续查单/回调/入账都按它核对。
+        order.payable_amount = result.quoted_amount
+        current.qr_quoted_amount = result.quoted_amount
+    current.qr_mismatch = None
+    current.last_error = None
+    current.error_at = None
     current.qr_ciphertext = result.ciphertext
     current.qr_state = "READY"
     await db.commit()

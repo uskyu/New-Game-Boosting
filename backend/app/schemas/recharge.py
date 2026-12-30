@@ -74,6 +74,8 @@ class RechargeActionResponse(BaseModel):
     attempt_id: str | None = None
     pay_url: str | None = None
     params: dict[str, str] | None = Field(default=None, repr=False)
+    # 实际应付金额（码支付浮动后）；无浮动/旧单为空，页面临时回退 amount。
+    payable_amount: Decimal | None = None
 
     @field_serializer("expires_at")
     def serialize_deadline(self, value: datetime | None) -> str | None:
@@ -98,6 +100,7 @@ class RechargeResponse(BaseModel):
     id: int = Field(description="充值订单ID")
     trade_no: str = Field(description="商户订单号")
     amount: Decimal = Field(description="充值金额（元）")
+    payable_amount: Decimal | None = Field(default=None, description="实际应付金额（浮动后）")
     payment_method: str = Field(description="支付方式")
     status: RechargeStatus = Field(description="状态")
     created_at: datetime = Field(description="创建时间")
@@ -176,6 +179,7 @@ class AdminRechargeResponse(BaseModel):
     id: int = Field(description="充值订单ID")
     trade_no: str = Field(description="商户订单号")
     amount: Decimal = Field(description="充值金额（元）")
+    payable_amount: Decimal | None = Field(default=None, description="实际应付金额（浮动后）")
     payment_method: str = Field(description="支付方式")
     gateway_id: int | None = Field(default=None, description="下单时使用的支付网关 ID")
     gateway_name: str | None = Field(default=None, description="下单时使用的网关名称快照")

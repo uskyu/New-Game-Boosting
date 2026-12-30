@@ -541,3 +541,22 @@ async def test_sync_pending_isolates_single_order_exception(monkeypatch):
     assert summary["errors"] == 1
     assert summary["unpaid"] == 1
     assert summary["paid"] == 0
+
+
+async def test_allow_quoted_accepts_float_above_order(monkeypatch):
+    handler, _ = _recorder(_ok_payload(money="1000.01"))
+    _patch_client(monkeypatch, handler)
+    result = await service.query_gateway_order(
+        _gateway(), "RCG1NOABCDEF1700000000", expected_amount=Decimal("1000.00"), allow_quoted=True
+    )
+    assert result.outcome is service.QueryOutcome.PAID
+    assert result.upstream["money"] == "1000.01"
+
+
+async def test_allow_quoted_still_rejects_below_order(monkeypatch):
+    handler, _ = _recorder(_ok_payload(money="999.99"))
+    _patch_client(monkeypatch, handler)
+    result = await service.query_gateway_order(
+        _gateway(), "RCG1NOABCDEF1700000000", expected_amount=Decimal("1000.00"), allow_quoted=True
+    )
+    assert result.outcome is service.QueryOutcome.AMOUNT_MISMATCH

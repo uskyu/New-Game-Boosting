@@ -309,6 +309,7 @@ def _recharge_response(order: RechargeOrder) -> AdminRechargeResponse:
         id=order.id,
         trade_no=order.trade_no,
         amount=order.amount,
+        payable_amount=order.payable_amount,
         payment_method=order.payment_method,
         gateway_id=order.gateway_id,
         gateway_name=order.gateway_name,

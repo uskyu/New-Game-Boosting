@@ -54,7 +54,7 @@ onBeforeUnmount(() => {
           <h3 id="checkout-log-title" class="text-xl font-semibold text-ink-1">支付诊断 · {{ attempts.length }} 次</h3>
           <button type="button" class="btn-ghost min-h-[44px]" @click="emit('close')">关闭</button>
         </header>
-        <p class="break-all text-sm text-ink-2">{{ formatPrice(order.amount) }} · 本站单号 {{ order.trade_no }}</p>
+        <p class="break-all text-sm text-ink-2">{{ formatPrice(order.payable_amount ?? order.amount) }}<template v-if="order.payable_amount != null && Number(order.payable_amount) !== Number(order.amount)">（面额 {{ formatPrice(order.amount) }}）</template> · 本站单号 {{ order.trade_no }}</p>
         <p class="mt-1 text-xs text-ink-2">支付入口截止 {{ formatDateTime(order.expires_at) }} · 页面离开不代表付款成功</p>
         <article v-for="entry in attempts" :key="entry.sequence" class="mt-3 space-y-1.5 rounded-tile border border-line-1 p-3 text-xs leading-5 text-ink-2">
           <div class="flex flex-wrap justify-between gap-1 font-medium text-ink-1">
@@ -73,9 +73,8 @@ onBeforeUnmount(() => {
           <div v-if="entry.qr_mismatch" class="rounded-lg bg-surface-3 px-3 py-2 text-ink-1">
             <p class="font-medium">{{ mismatchLabel(entry.qr_mismatch) }}</p>
             <p v-if="entry.qr_quoted_amount != null" class="tabular-nums">
-              本站 {{ formatPrice(order.amount) }} · 上游 {{ formatPrice(entry.qr_quoted_amount) }}
+              实际应付 {{ formatPrice(entry.qr_quoted_amount) }}<template v-if="Number(entry.qr_quoted_amount) !== Number(order.amount)">（面额 {{ formatPrice(order.amount) }}）</template>
             </p>
-            <p v-if="entry.qr_mismatch === 'money'" class="text-ink-2">请核对上游浮动金额设置和实际付款状态，报价不代表已扣款。</p>
           </div>
           <p v-if="entry.last_error" class="text-warning">{{ entry.last_error }} {{ errors[entry.last_error] }} · {{ formatDateTime(entry.error_at) }}</p>
         </article>

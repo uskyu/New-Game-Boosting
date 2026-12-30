@@ -5,7 +5,7 @@ import { createRechargeFlow, rechargeWindow } from '../rechargePayment'
 
 const now = Date.parse('2026-12-27T16:00:00Z')
 const order = {
-  trade_no: 'RCG123', amount: '6.50', payment_method: 'alipay', status: 'PENDING',
+  trade_no: 'RCG123', amount: '6.50', payable_amount: null, payment_method: 'alipay', status: 'PENDING',
   expires_at: '2026-12-27T16:01:00Z', can_pay: true,
 }
 const purchase = {
@@ -305,9 +305,11 @@ describe('站内支付宝收银台', () => {
     store.resumeRecharge.mockResolvedValue(ok(wx))
     await flow.create(6.5, 'wxpay')
     expect(flow.qr.value.payment_method).toBe('wxpay')
+    expect(flow.qr.value.payable_amount).toBe(null)
     flow.closeQr()
     await flow.query({ ...order, payment_method: 'wxpay', checkout_mode: 'QR' }, true)
     expect(flow.qr.value.payment_method).toBe('wxpay')
+    expect(flow.qr.value.payable_amount).toBe(null)
     expect(submit).not.toHaveBeenCalled()
   })
 
@@ -318,6 +320,14 @@ describe('站内支付宝收银台', () => {
     await flow.query(blocked, true)
     expect(store.resumeRecharge).not.toHaveBeenCalled()
     expect(flow.row({ ...blocked, status: 'SUCCESS' }).notice).toBeNull()
+  })
+
+  it('浮动应付金额随取码结果带入收银台且不丢失', async () => {
+    const floated = { ...qr, payable_amount: '6.52' }
+    store.createRecharge.mockResolvedValue(ok(floated))
+    await flow.create(6.5, 'alipay')
+    expect(flow.qr.value.payable_amount).toBe('6.52')
+    expect(flow.qr.value.amount).toBe('6.50')
   })
 
   it('创建和重开都不提交表单；只显示本站图片，关闭后停止查询', async () => {

@@ -73,10 +73,17 @@ class RechargeOrder(Base):
         index=True,
     )
 
-    # 充值金额（元），即上游实收金额
+    # 充值面额（元）：用户发起时填写的金额。码支付个人收款会按渠道策略浮动，
+    # 实际应付金额写入 payable_amount；钱包仍按实付金额入账。
     amount: Mapped[Decimal] = mapped_column(
         Numeric(precision=12, scale=2),
         nullable=False,
+    )
+
+    # 上游码支付取码返回的浮动后应付/实收金额；为空表示按 amount 处理（外跳及旧数据）。
+    payable_amount: Mapped[Decimal | None] = mapped_column(
+        Numeric(precision=12, scale=2),
+        nullable=True,
     )
 
     # 支付方式 type（alipay / wxpay / ...）
@@ -178,10 +185,15 @@ class RechargeOrder(Base):
         lazy="selectin", order_by="RechargeAttempt.sequence", cascade="all, delete-orphan",
     )
 
+    @property
+    def effective_amount(self) -> Decimal:
+        """实际应付/实收金额：有浮动报价用浮动后的金额，否则用下单金额。"""
+        return self.payable_amount if self.payable_amount is not None else self.amount
+
     def __repr__(self) -> str:
         return (
             f"<RechargeOrder(id={self.id}, trade_no={self.trade_no}, "
-            f"amount={self.amount}, status={self.status.value})>"
+            f"amount={self.amount}, payable={self.payable_amount}, status={self.status.value})>"
         )
 
 

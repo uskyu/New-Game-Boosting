@@ -1153,7 +1153,8 @@ onUnmounted(() => {
               class="info-tile min-w-0 !p-3 text-xs leading-5 text-ink-2 sm:!p-4"
             >
               <div class="flex flex-wrap items-center gap-2">
-                <p class="break-all text-base font-semibold tabular-nums text-price sm:text-lg">{{ formatPrice(item.amount) }}</p>
+                <p class="break-all text-base font-semibold tabular-nums text-price sm:text-lg">{{ formatPrice(item.payable_amount ?? item.amount) }}</p>
+                <span v-if="item.payable_amount != null && Number(item.payable_amount) !== Number(item.amount)" class="text-xs text-ink-2">面额 {{ formatPrice(item.amount) }}</span>
                 <span :class="['tag shrink-0', getRechargeStatusMeta(item.status).tagClass]">
                   {{ getRechargeStatusMeta(item.status).label }}
                 </span>
